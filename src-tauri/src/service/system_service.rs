@@ -1,10 +1,10 @@
-use crate::domain::RuntimeCapabilities;
-use crate::domain::{HookResult, HooksDef};
+use crate::domain::{HookResult, HooksDef, RuntimeCapabilities};
 use crate::service::env_apply;
 use crate::service::storage_service;
 use log::{info, warn};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Instant;
@@ -40,11 +40,16 @@ pub fn queue_post_hooks(hooks: Option<HooksDef>) -> Result<(), String> {
         return Ok(());
     };
 
-    thread::Builder::new()
+    #[cfg(not(test))]
+    let dispatch = spawn_post_hook_command;
+    #[cfg(test)]
+    let dispatch = super::test_support::hook_dispatcher();
+
+    let _worker = thread::Builder::new()
         .name("clicky-post-hooks".to_string())
         .spawn(move || {
             let started = Instant::now();
-            let results = spawn_post_hooks(Some(&hooks));
+            let results = spawn_post_hooks(Some(&hooks), dispatch);
             info!(
                 "[clicky][hooks] queued total={}ms count={}",
                 started.elapsed().as_millis(),
@@ -62,6 +67,9 @@ pub fn queue_post_hooks(hooks: Option<HooksDef>) -> Result<(), String> {
             }
         })
         .map_err(|e| format!("failed to queue post hooks: {}", e))?;
+
+    #[cfg(test)]
+    super::test_support::SYSTEM.with_borrow_mut(|system| system.hook_workers.push(_worker));
 
     Ok(())
 }
@@ -90,61 +98,18 @@ pub fn persist_idea_env_snapshot(items: &[(String, String)]) -> Result<Option<St
     Ok(Some(path.display().to_string()))
 }
 
-#[cfg(test)]
-/// Runs post-apply hooks in a shell appropriate for the host OS.
-pub fn run_post_hooks(hooks: Option<&HooksDef>) -> Vec<HookResult> {
-    let mut results = Vec::new();
-    let Some(post_hooks) = hooks.and_then(|h| h.post.as_ref()) else {
-        return results;
-    };
-
-    for cmd in post_hooks {
-        #[cfg(target_os = "windows")]
-        let output = Command::new("cmd").args(["/C", cmd]).output();
-
-        #[cfg(not(target_os = "windows"))]
-        let output = Command::new("sh").args(["-c", cmd]).output();
-
-        match output {
-            Ok(out) => {
-                let success = out.status.success();
-                let mut msg = String::new();
-                if !out.stdout.is_empty() {
-                    msg.push_str(&String::from_utf8_lossy(&out.stdout));
-                }
-                if !out.stderr.is_empty() {
-                    if !msg.is_empty() {
-                        msg.push_str("\n");
-                    }
-                    msg.push_str(&String::from_utf8_lossy(&out.stderr));
-                }
-                results.push(HookResult {
-                    command: cmd.clone(),
-                    success,
-                    code: out.status.code(),
-                    message: msg.trim().to_string(),
-                });
-            }
-            Err(e) => results.push(HookResult {
-                command: cmd.clone(),
-                success: false,
-                code: None,
-                message: e.to_string(),
-            }),
-        }
-    }
-    results
-}
-
 /// Starts post-apply hooks without waiting so shell wrappers do not flash or steal focus.
-fn spawn_post_hooks(hooks: Option<&HooksDef>) -> Vec<HookResult> {
+fn spawn_post_hooks(
+    hooks: Option<&HooksDef>,
+    mut dispatch: impl FnMut(&str) -> Result<(), String>,
+) -> Vec<HookResult> {
     let mut results = Vec::new();
     let Some(post_hooks) = hooks.and_then(|h| h.post.as_ref()) else {
         return results;
     };
 
     for cmd in post_hooks {
-        let output = spawn_post_hook_command(cmd);
+        let output = dispatch(cmd);
         match output {
             Ok(()) => results.push(HookResult {
                 command: cmd.clone(),
@@ -164,6 +129,7 @@ fn spawn_post_hooks(hooks: Option<&HooksDef>) -> Vec<HookResult> {
     results
 }
 
+#[cfg(not(test))]
 fn spawn_post_hook_command(cmd: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {

@@ -1,0 +1,28 @@
+{
+  "groups": {
+    "api": {
+      "environments": {
+        "dev": {
+          "variables": {
+            "P26_API_URL": "https://dev.example.invalid",
+            "P26_API_TOKEN": "dummy-dev"
+          },
+          "hooks": { "post": ["echo p26-api-dev"] }
+        },
+        "sit": {
+          "variables": {
+            "P26_API_URL": "https://sit.example.invalid",
+            "P26_API_TOKEN": "dummy-sit"
+          },
+          "hooks": { "post": ["echo p26-api-sit"] }
+        }
+      }
+    },
+    "worker": {
+      "environments": {
+        "dev": { "variables": { "P26_WORKER_PASSWORD": "dummy-worker-dev" } },
+        "sit": { "variables": { "P26_WORKER_PASSWORD": "dummy-worker-sit" } }
+      }
+    }
+  }
+}
