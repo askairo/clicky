@@ -37,17 +37,16 @@ import type {
 } from "../domain";
 
 // Page-level orchestration: keep network/IPC details out of the React hook.
-export async function loadGroups(preferred: string | undefined, selectedGroup: string) {
-  const list = await listGroups();
-  const target = preferred || selectedGroup || list[0]?.name || "";
-  return { list, target };
-}
-
-export async function loadEnvironments(groupName: string, preferred: string | undefined, selectedEnv: string) {
-  if (!groupName) return { list: [] as EnvSummary[], target: "" };
-  const list = await listEnvironments(groupName);
-  const target = preferred || selectedEnv || list[0]?.name || "";
-  return { list, target };
+export async function loadWorkspace(groupName?: string, envName?: string) {
+  const groups = await listGroups();
+  const group = groups.find((g) => g.name === groupName)?.name ?? groups[0]?.name ?? "";
+  const [envs, active] = await Promise.all([
+    group ? listEnvironments(group) : [],
+    loadActiveEnvironments(group).catch(() => null),
+  ]);
+  const env = envs.find((e) => e.name === envName) ?? envs.find((e) => active?.includes(e.name)) ?? envs[0];
+  const variables = await loadDraftVariables(group, env?.name ?? "");
+  return { groups, group, envs, env: env?.name ?? "", active, variables };
 }
 
 export async function loadActiveEnvironments(groupName: string) {
@@ -100,11 +99,18 @@ export async function saveVarsFlow(selectedGroup: string, selectedEnv: string, d
 }
 
 export async function applyEnvFlow(selectedGroup: string, selectedEnv: string) {
-  const result = await applyEnvironment(selectedGroup, selectedEnv);
-  return {
-    result,
-    message: `已应用 ${result.group}/${result.environment}，成功 ${result.summary.success}/${result.summary.total} 个变量。`,
-  };
+  const target = `${selectedGroup}/${selectedEnv}`;
+  let summary: ApplyResultDto["summary"] | undefined;
+  try {
+    summary = (await applyEnvironment(selectedGroup, selectedEnv)).summary;
+  } catch {
+    // The page rechecks activation independently, even when a write is rejected.
+  }
+  if (!summary || summary.failed > 0) {
+    const detail = summary ? `，${summary.total} 项中 ${summary.failed} 项失败` : "，请检查系统权限或配置";
+    return { ok: false, message: `应用失败：${target}${detail}。` };
+  }
+  return { ok: true, message: `已应用 ${target}：处理 ${summary.total} 项，变更 ${summary.changed} 项。` };
 }
 
 export async function renameGroupFlow(selectedGroup: string, nextName: string, groups: GroupSummary[]): Promise<{ ok: false; message: string } | { ok: true; next: string; message: string }> {
@@ -195,26 +201,6 @@ export async function loadCurrentEnvSelection() {
 
 export async function loadRuntimeCapabilities(): Promise<RuntimeCapabilitiesDto> {
   return getRuntimeCapabilities();
-}
-
-export async function syncFromCurrentSelection(
-  onGroup: (group: string) => void,
-  onEnv: (env: string) => void,
-  refresh: {
-    groups: (preferred?: string) => Promise<void>;
-    envs: (groupName: string, preferred?: string) => Promise<void>;
-    activeEnvs: (groupName: string) => Promise<void>;
-  },
-) {
-  // When the tray switches environments, refresh the sidebar and editor together to avoid stale mixed state.
-  const current = await loadCurrentEnvSelection();
-  if (!current) return { ok: false as const };
-  onGroup(current.group);
-  onEnv(current.env);
-  await refresh.groups(current.group);
-  await refresh.envs(current.group, current.env);
-  await refresh.activeEnvs(current.group);
-  return { ok: true as const, current };
 }
 
 export type { ApplyResultDto, ImportSummaryDto };
