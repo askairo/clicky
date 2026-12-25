@@ -1,31 +1,12 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useState } from "react";
 import { CheckCircle2, CircleAlert, Globe, Layers, Monitor, Moon, Plug, Settings2, Sun, X } from "lucide-react";
 import "../styles/app.css";
 import { useClickyPageModel } from "../hooks/useClickyPageModel";
 import type { ImportConflictStrategy, ImportTargetMode } from "../../domain";
 import { themeLabel } from "../../utils/clickyHelpers";
 import EnvironmentPage from "./EnvironmentPage";
-
-function Modal({ title, onClose, wide, children }: {
-  title: string;
-  onClose: () => void;
-  wide?: boolean;
-  children: ReactNode;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const dialog = ref.current!;
-    dialog.showModal();
-    dialog.querySelector<HTMLInputElement>("input:not([readonly])")?.focus();
-    return () => dialog.close();
-  }, []);
-  return (
-    <dialog ref={ref} aria-label={title} className={wide ? "io-modal" : "action-modal"}
-      onCancel={onClose} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div>{children}</div>
-    </dialog>
-  );
-}
+import SitesPage from "./SitesPage";
+import Modal from "../components/Modal";
 
 function Feedback({ c, modal = false }: { c: ReturnType<typeof useClickyPageModel>; modal?: boolean }) {
   const { actionFeedback, trayFeedback } = c;
@@ -85,17 +66,7 @@ function App() {
         </nav>
       </header>
 
-      {sites ? (
-        <main>
-          <div className="summary-band"><h1>网站与账号</h1></div>
-          <section className="sites-empty">
-            <Globe size={32} />
-            <h2>网站与账号管理暂未开放</h2>
-            <p>当前版本不支持添加网站或保存账号和密码。</p>
-            <button className="ghost-action" onClick={() => setSites(false)}>返回环境配置</button>
-          </section>
-        </main>
-      ) : <EnvironmentPage c={c} />}
+      {sites ? <SitesPage settingsOpen={settings} /> : <EnvironmentPage c={c} />}
 
       <footer className="app-footer">
         {!c.ioModalOpen && !c.actionModal && <Feedback c={c} />}

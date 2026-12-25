@@ -83,8 +83,28 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
-/// Hides the main window and returns the app to menu-bar-only mode on macOS.
+const CLEAR_WEBSITE_SECRETS: &str = "window.dispatchEvent(new Event('clicky-main-window-hiding'));";
+
+pub fn clear_hidden_window_secrets(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.eval(CLEAR_WEBSITE_SECRETS);
+    }
+}
+
+/// Hides the main window after the WebView has cleared any displayed website password.
 pub fn hide_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let app = app.clone();
+        // If dispatch fails, keep the window open so an uncleared WebView cannot be restored from the tray.
+        let _ = window.eval_with_callback(CLEAR_WEBSITE_SECRETS, move |_| {
+            finish_hiding_main_window(&app);
+        });
+    } else {
+        finish_hiding_main_window(app);
+    }
+}
+
+fn finish_hiding_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }

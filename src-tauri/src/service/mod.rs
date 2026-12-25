@@ -1,5 +1,7 @@
+pub mod credential_vault;
 pub mod env_apply;
 pub mod log_service;
+pub mod site_storage;
 pub mod storage_service;
 pub mod system_service;
 #[cfg(test)]

@@ -49,6 +49,7 @@ async function renderPage(t, overrides = {}) {
     const { groupName, envName, oldName, newName } = args ?? {};
     const environments = groups[groupName]?.environments;
     switch (command) {
+      case "list_sites": return { sites: [], categories: ["研发工具", "服务器", "协作平台"], cleanup_pending: false };
       case "get_runtime_capabilities": return { apply_scope_hint: "新开进程生效" };
       case "list_groups": return Object.entries(groups).map(([name, group]) => ({
         name, env_count: Object.keys(group.environments).length,
@@ -143,8 +144,9 @@ test("AppPage preserves a draft across sites, settings, theme changes and tray u
   const count = calls.length;
   await click("网站与账号");
   assert.equal(text('[aria-current="page"]'), "网站与账号");
-  assert.match(text("main"), /暂未开放/);
-  assert.equal(find("input"), null);
+  assert.match(text("main"), /还没有网站记录/);
+  assert.ok(find('input[type="search"]'));
+  assert.equal(find('input[type="password"]'), null);
   await click("设置");
   assert.match(text("dialog"), /MCP 服务.*未开启/);
   assert.equal(find("dialog input"), null);
@@ -159,7 +161,7 @@ test("AppPage preserves a draft across sites, settings, theme changes and tray u
   await click("MCP 未开启");
   assert.equal(find(token).type, "password");
   await click("关闭");
-  assert.equal(calls.length, count);
+  assert.deepEqual(calls.slice(count).map(({ command }) => command), ["list_sites"]);
   assert.equal(text(selected), "sit");
   assert.equal(text(activated), "dev");
   assert.equal(find(url).value, "unsaved");
@@ -171,6 +173,86 @@ test("AppPage preserves a draft across sites, settings, theme changes and tray u
   assert.equal(find(url).value, "unsaved");
   assert.deepEqual(requests("apply_environment"), []);
   assert.deepEqual(requests("save_environment_variables"), []);
+});
+
+test("AppPage reveals only the selected website and drops late passwords after navigation", async (t) => {
+  const site = { id: "fixture", name: "文档站", url: "https://docs.example.test/", category: "协作平台", account: "fixture", has_password: true };
+  const password = randomUUID();
+  let resolveReveal;
+  const { click, find, text, requests, overrides } = await renderPage(t, {
+    list_sites: () => ({ categories: [site.category], sites: [site], cleanup_pending: false }),
+    reveal_site_password: () => new Promise((resolve) => { resolveReveal = resolve; }),
+    open_site: () => undefined,
+  });
+  await click("网站与账号");
+  await click("编辑网站：文档站");
+  assert.equal(find('dialog input[type="password"]').value, "");
+  await click("取消");
+  await click("打开网站：文档站");
+  assert.deepEqual(requests("open_site"), [{ id: site.id }]);
+  assert.deepEqual(requests("reveal_site_password"), []);
+
+  await click("显示密码：文档站");
+  await click("设置");
+  await click("关闭");
+  await act(async () => resolveReveal(password));
+  assert.ok(!text("main").includes(password));
+  assert.deepEqual(requests("reveal_site_password"), [{ id: site.id }]);
+
+  overrides.reveal_site_password = () => { throw password; };
+  await click("显示密码：文档站");
+  assert.equal(text("main [role=alert]"), "操作失败，请重试。");
+  assert.ok(!text("main").includes(password));
+  assert.deepEqual(requests("save_site"), []);
+});
+
+test("AppPage clears website passwords when the window hides and ignores a late response", async (t) => {
+  const site = { id: "fixture", name: "文档站", url: "https://docs.example.test/", category: "协作平台", account: "fixture", has_password: true };
+  const password = randomUUID();
+  const { click, text, find, requests, overrides } = await renderPage(t, {
+    list_sites: () => ({ categories: [site.category], sites: [site], cleanup_pending: false }),
+    reveal_site_password: () => password,
+  });
+  const hide = () => act(async () => window.dispatchEvent(new window.Event("clicky-main-window-hiding")));
+  await click("网站与账号");
+  await click("显示密码：文档站");
+  const output = find(".site-password-text");
+  assert.ok(output.textContent === password);
+  await hide();
+  assert.equal(output.textContent, "");
+  assert.equal(text(".site-password-text"), "••••••");
+
+  let resolveReveal;
+  overrides.reveal_site_password = () => new Promise((resolve) => { resolveReveal = resolve; });
+  await click("显示密码：文档站");
+  await hide();
+  await act(async () => resolveReveal(password));
+  assert.ok(!text("main").includes(password));
+  assert.equal(text(".site-password-text"), "••••••");
+  assert.deepEqual(requests("reveal_site_password"), [{ id: site.id }, { id: site.id }]);
+});
+
+test("AppPage explicitly retries failed website migration without reloading the environment", async (t) => {
+  let attempts = 0;
+  const { click, text, requests } = await renderPage(t, {
+    list_sites: () => { throw "site_storage_failed"; },
+    retry_site_storage: () => {
+      attempts++;
+      if (attempts === 1) throw "site_storage_failed";
+      return { categories: ["研发工具"], sites: [], cleanup_pending: false };
+    },
+  });
+  await click("网站与账号");
+  assert.match(text("main"), /暂时无法读写/);
+  assert.deepEqual(requests("retry_site_storage"), []);
+  await click("重试读取网站");
+  assert.match(text("main"), /暂时无法读写/);
+  await click("重试读取网站");
+  assert.match(text("main"), /还没有网站记录/);
+  assert.equal(requests("retry_site_storage").length, 2);
+  assert.equal(requests("list_sites").length, 1);
+  assert.equal(requests("list_groups").length, 1);
+  assert.deepEqual(requests("save_site"), []);
 });
 
 test("AppPage distinguishes rejection, partial failure, mismatched detection and unavailable detection", async (t) => {
@@ -326,7 +408,7 @@ test("AppPage keeps a sensitive value masked while renaming its key and discardi
   await edit('input[aria-label="变量名 1"]', "");
   assert.equal(find(token).type, "password");
   await click("网站与账号");
-  await click("返回环境配置");
+  await click("环境配置");
   assert.equal(find(token).type, "password");
   await click("放弃更改");
   await click("放弃更改");
@@ -678,7 +760,7 @@ for (const command of ["list_groups", "list_environments", "get_environment_vari
     assert.ok(find(".primary-action").disabled);
     await click("重新加载");
     await click("网站与账号");
-    await click("返回环境配置");
+    await click("环境配置");
     assert.match(text("main"), /配置加载失败/);
     delete overrides[command];
     await click("重新加载");
@@ -984,7 +1066,7 @@ for (const added of [true, false]) {
       assert.equal(find(value).type, "text");
       if (route === "sites") {
         await click("网站与账号");
-        await click("返回环境配置");
+        await click("环境配置");
       } else {
         await click("设置");
         masked();

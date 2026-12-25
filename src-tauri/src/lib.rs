@@ -119,15 +119,14 @@ fn init_storage() -> Result<(), String> {
     let mut conn = storage_service::open_db()?;
     storage_service::ensure_db_schema(&conn)?;
 
-    if db_exists {
-        return Ok(());
+    if !db_exists {
+        if let Ok(yaml_cfg) = storage_service::load_config_from_yaml() {
+            storage_service::save_config_to_db(&mut conn, &yaml_cfg)?;
+        }
     }
 
-    if let Ok(yaml_cfg) = storage_service::load_config_from_yaml() {
-        storage_service::save_config_to_db(&mut conn, &yaml_cfg)?;
-    }
-
-    Ok(())
+    service::site_storage::ensure_schema(&conn)
+        .map_err(|_| "failed to initialize website storage".to_owned())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -158,9 +157,17 @@ pub fn run() {
             if window.label() != "main" {
                 return;
             }
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                service::tray_service::hide_main_window(window.app_handle());
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    service::tray_service::hide_main_window(window.app_handle());
+                }
+                WindowEvent::Focused(false)
+                    if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true) =>
+                {
+                    service::tray_service::clear_hidden_window_secrets(window.app_handle());
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -179,7 +186,14 @@ pub fn run() {
             controller::commands::save_environment_variables,
             controller::commands::apply_environment,
             controller::commands::get_current_env_selection,
-            controller::commands::get_runtime_capabilities
+            controller::commands::get_runtime_capabilities,
+            controller::sites::list_sites,
+            controller::sites::retry_site_storage,
+            controller::sites::save_site,
+            controller::sites::delete_site,
+            controller::sites::reveal_site_password,
+            controller::sites::retry_site_credential_cleanup,
+            controller::sites::open_site
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
