@@ -49,14 +49,16 @@ jobs:
       - name: Create isolated macOS login keychain
         if: runner.os == 'macOS'
         env:
-          CLICKY_NATIVE_HOME: ${{ runner.temp }}/clicky-native-home
+          HOME: ${{ runner.temp }}/clicky-native-home
         run: |
-          mkdir -p "$CLICKY_NATIVE_HOME/Library/Keychains"
+          mkdir -p "$HOME/Library/Keychains"
+          keychain_path="$HOME/Library/Keychains/login.keychain-db"
           set +x
           kc_phrase="$(openssl rand -hex 16)"
-          security create-keychain -p "$kc_phrase" "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db"
-          security set-keychain-settings -lut 21600 "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db"
-          security unlock-keychain -p "$kc_phrase" "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db"
+          security create-keychain -p "$kc_phrase" "$keychain_path"
+          test -f "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$kc_phrase" "$keychain_path"
 
       - name: Full serial Rust tests (Windows native credential smoke)
         if: runner.os == 'Windows'
