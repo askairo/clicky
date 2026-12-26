@@ -46,6 +46,42 @@ jobs:
         working-directory: src-tauri
         run: cargo check --locked
 
+      - name: Probe disposable macOS keychains
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        env:
+          HOME: ${{ runner.temp }}/clicky-native-home
+        run: |
+          set +x
+          mkdir -p "$HOME/Library/Keychains"
+          probe_command() {
+            local status=0 exists=false
+            security "$@" "$probe_path" >/dev/null 2>&1 || status=$?
+            if test -f "$probe_path"; then exists=true; fi
+            printf '%s %s exit=%s exists=%s\n' "$variant" "$1" "$status" "$exists"
+          }
+          random_phrase="$(openssl rand -hex 32)"
+          for variant in random empty; do
+            probe_path="$RUNNER_TEMP/clicky-probe-$variant.keychain-db"
+            phrase=""
+            if [[ "$variant" == random ]]; then phrase="$random_phrase"; fi
+            probe_command create-keychain -p "$phrase"
+            probe_command set-keychain-settings -lut 21600
+            probe_command unlock-keychain -p "$phrase"
+          done
+
+      - name: Remove disposable macOS keychains
+        if: always() && runner.os == 'macOS'
+        env:
+          HOME: ${{ runner.temp }}/clicky-native-home
+        run: |
+          set +x
+          for variant in random empty; do
+            probe_path="$RUNNER_TEMP/clicky-probe-$variant.keychain-db"
+            security delete-keychain "$probe_path" >/dev/null 2>&1 || true
+            rm -f "$probe_path" || echo "$variant probe cleanup failed"
+          done
+
       - name: Create isolated macOS login keychain
         if: runner.os == 'macOS'
         env:
