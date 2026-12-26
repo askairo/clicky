@@ -3,6 +3,38 @@ mod controller;
 mod domain;
 mod service;
 
+#[doc(hidden)]
+#[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
+pub mod native_credential_smoke {
+    use crate::service::credential_vault::{CredentialVault, SystemCredentialVault, VaultError};
+
+    fn error_name(error: VaultError) -> &'static str {
+        match error {
+            VaultError::Unavailable => "native credential store unavailable",
+            VaultError::Denied => "native credential store operation denied",
+            VaultError::Missing => "native credential missing",
+        }
+    }
+
+    pub fn write(reference: &str, value: &str) -> Result<(), &'static str> {
+        SystemCredentialVault
+            .write(reference, value)
+            .map_err(error_name)
+    }
+
+    pub fn read(reference: &str) -> Result<Option<String>, &'static str> {
+        match SystemCredentialVault.read(reference) {
+            Ok(value) => Ok(Some(value)),
+            Err(VaultError::Missing) => Ok(None),
+            Err(error) => Err(error_name(error)),
+        }
+    }
+
+    pub fn delete(reference: &str) -> Result<(), &'static str> {
+        SystemCredentialVault.delete(reference).map_err(error_name)
+    }
+}
+
 use crate::service::storage_service;
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
