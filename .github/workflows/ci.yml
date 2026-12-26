@@ -54,7 +54,8 @@ jobs:
           mkdir -p "$HOME/Library/Keychains"
           keychain_path="$HOME/Library/Keychains/login.keychain-db"
           set +x
-          kc_phrase="$(openssl rand -hex 16)"
+          # Try an empty passphrase for unlock failures only on throwaway hosted runners with synthetic credentials.
+          kc_phrase=""
           security create-keychain -p "$kc_phrase" "$keychain_path"
           test -f "$keychain_path"
           security set-keychain-settings -lut 21600 "$keychain_path"
