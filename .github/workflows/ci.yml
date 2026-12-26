@@ -9,7 +9,7 @@ on:
     types: [published]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   validate:
@@ -52,8 +52,10 @@ jobs:
           CLICKY_NATIVE_HOME: ${{ runner.temp }}/clicky-native-home
         run: |
           mkdir -p "$CLICKY_NATIVE_HOME/Library/Keychains"
-          security create-keychain -p "" "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db"
-          security unlock-keychain -p "" "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db"
+          set +x
+          kc_phrase="$(openssl rand -hex 32)"
+          security create-keychain -p "$kc_phrase" "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db"
+          security unlock-keychain -p "$kc_phrase" "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db"
 
       - name: Full serial Rust tests (Windows native credential smoke)
         if: runner.os == 'Windows'
@@ -111,11 +113,29 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build bundles and upload workflow artifacts
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build bundles
+        run: npm run tauri -- build --bundles ${{ matrix.bundles }}
+
+      - name: Upload NSIS
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
         with:
-          args: --bundles ${{ matrix.bundles }}
-          uploadWorkflowArtifacts: true
-          workflowArtifactNamePattern: "[platform]-[arch]-[bundle]"
+          name: Windows-nsis
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+      - name: Upload MSI
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-msi
+          path: src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error
+
+      - name: Upload DMG
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macOS-dmg
+          path: src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error

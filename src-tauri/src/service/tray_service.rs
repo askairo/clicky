@@ -74,6 +74,7 @@ pub fn sync_tray_menu(app: &AppHandle) {
 /// Shows and focuses the existing main window instead of opening a duplicate.
 pub fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
         let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
         let _ = window.show();
         let _ = window.unminimize();
