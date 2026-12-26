@@ -53,8 +53,9 @@ jobs:
         run: |
           mkdir -p "$CLICKY_NATIVE_HOME/Library/Keychains"
           set +x
-          kc_phrase="$(openssl rand -hex 32)"
+          kc_phrase="$(openssl rand -hex 16)"
           security create-keychain -p "$kc_phrase" "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db"
+          security set-keychain-settings -lut 21600 "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db"
           security unlock-keychain -p "$kc_phrase" "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db"
 
       - name: Full serial Rust tests (Windows native credential smoke)
