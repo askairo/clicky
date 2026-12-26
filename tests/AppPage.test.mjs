@@ -40,6 +40,7 @@ async function renderPage(t, overrides = {}) {
   });
 
   const active = { api: ["dev"], worker: ["dev"] };
+  let mcpSettings = { enabled: false, authorization_version: 1, profile: null };
   const calls = [];
   const unexpected = [];
   const summary = { total: 2, success: 2, failed: 0, changed: 2 };
@@ -50,6 +51,11 @@ async function renderPage(t, overrides = {}) {
     const environments = groups[groupName]?.environments;
     switch (command) {
       case "list_sites": return { sites: [], categories: ["研发工具", "服务器", "协作平台"], cleanup_pending: false };
+      case "get_mcp_settings": return mcpSettings;
+      case "save_mcp_profile": mcpSettings = { ...mcpSettings, profile: args.profile, authorization_version: mcpSettings.authorization_version + 1 }; return mcpSettings;
+      case "set_mcp_enabled": mcpSettings = { ...mcpSettings, enabled: args.enabled, authorization_version: mcpSettings.authorization_version + 1 }; return mcpSettings;
+      case "revoke_mcp_profile": mcpSettings = { ...mcpSettings, enabled: false, profile: null, authorization_version: mcpSettings.authorization_version + 1 }; return mcpSettings;
+      case "get_mcp_launch_config": return { mcpServers: { clicky: { command: "/tmp/clicky", args: ["--mcp-server", "--profile", "default"] } } };
       case "get_runtime_capabilities": return { apply_scope_hint: "新开进程生效" };
       case "list_groups": return Object.entries(groups).map(([name, group]) => ({
         name, env_count: Object.keys(group.environments).length,
@@ -149,7 +155,9 @@ test("AppPage preserves a draft across sites, settings, theme changes and tray u
   assert.equal(find('input[type="password"]'), null);
   await click("设置");
   assert.match(text("dialog"), /MCP 服务.*未开启/);
-  assert.equal(find("dialog input"), null);
+  assert.match(text("dialog"), /同一账户下的其他进程也可调用/);
+  assert.match(text("dialog"), /Profile ID 只是选择标识/);
+  assert.ok(find("dialog input"));
   await click("关闭");
   for (const [name, mode] of [["深色", "dark"], ["浅色", "light"], ["跟随系统", "system"]]) {
     await click(name);
@@ -158,10 +166,13 @@ test("AppPage preserves a draft across sites, settings, theme changes and tray u
   await click("环境配置");
   assert.equal(find(token).type, "password");
   await click("显示敏感值");
-  await click("MCP 未开启");
+  await click("MCP 设置");
   assert.equal(find(token).type, "password");
   await click("关闭");
-  assert.deepEqual(calls.slice(count).map(({ command }) => command), ["list_sites"]);
+  assert.deepEqual(calls.slice(count).map(({ command }) => command), [
+    "list_sites", "get_mcp_settings", "list_groups", "list_sites", "list_environments", "list_environments",
+    "get_mcp_settings", "list_groups", "list_sites", "list_environments", "list_environments",
+  ]);
   assert.equal(text(selected), "sit");
   assert.equal(text(activated), "dev");
   assert.equal(find(url).value, "unsaved");
@@ -175,6 +186,22 @@ test("AppPage preserves a draft across sites, settings, theme changes and tray u
   assert.deepEqual(requests("save_environment_variables"), []);
 });
 
+test("MCP settings persist a selected read-only scope and revoke it", async (t) => {
+  const { find, text, click, requests } = await renderPage(t, {
+    get_mcp_settings: () => ({ enabled: false, authorization_version: 2, profile: { id: "default", name: "Synthetic Agent", environments: [{ group: "api", environment: "dev" }], sites: [] } }),
+  });
+  await click("设置");
+  assert.ok(find('dialog input[type="checkbox"]').checked);
+  await click("保存授权范围");
+  assert.deepEqual(requests("save_mcp_profile")[0].profile.environments, [{ group: "api", environment: "dev" }]);
+  assert.match(text("dialog"), /Profile ID 只是选择标识/);
+  await click("开启 MCP");
+  assert.match(text("dialog"), /MCP 服务 已开启/);
+  assert.doesNotMatch(text("dialog"), /--session/);
+  await click("撤销 Agent 授权");
+  assert.match(text("dialog"), /MCP 服务 未开启/);
+  assert.equal(requests("revoke_mcp_profile").length, 1);
+});
 test("AppPage reveals only the selected website and drops late passwords after navigation", async (t) => {
   const site = { id: "fixture", name: "文档站", url: "https://docs.example.test/", category: "协作平台", account: "fixture", has_password: true };
   const password = randomUUID();

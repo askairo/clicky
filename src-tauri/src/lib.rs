@@ -1,10 +1,10 @@
-﻿mod appservice;
+mod appservice;
 mod controller;
 mod domain;
 mod service;
 
 use crate::service::storage_service;
-use log::{error, info};
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
@@ -22,9 +22,31 @@ pub struct EnvSelection {
 #[derive(Default)]
 pub struct AppRuntimeState {
     recent: Mutex<VecDeque<EnvSelection>>,
+    mcp_session: Mutex<Option<service::mcp::McpDesktopSession>>,
 }
 
 impl AppRuntimeState {
+    pub(crate) fn set_mcp_session(
+        &self,
+        session: service::mcp::McpDesktopSession,
+    ) -> Result<(), String> {
+        let mut current = self
+            .mcp_session
+            .lock()
+            .map_err(|_| "MCP session state unavailable".to_owned())?;
+        *current = Some(session);
+        Ok(())
+    }
+
+    pub(crate) fn mcp_session_generation(&self) -> Result<String, String> {
+        self.mcp_session
+            .lock()
+            .map_err(|_| "MCP session state unavailable".to_owned())?
+            .as_ref()
+            .map(|session| session.generation().to_owned())
+            .ok_or_else(|| "MCP desktop session unavailable".to_owned())
+    }
+
     /// Stores the recent-env cache beside the local SQLite database.
     fn recent_file_path() -> Result<PathBuf, String> {
         let db = storage_service::db_path()?;
@@ -126,12 +148,26 @@ fn init_storage() -> Result<(), String> {
     }
 
     service::site_storage::ensure_schema(&conn)
-        .map_err(|_| "failed to initialize website storage".to_owned())
+        .map_err(|_| "failed to initialize website storage".to_owned())?;
+    service::mcp::ensure_schema(&conn).map_err(|_| "failed to initialize MCP storage".to_owned())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Starts the Tauri application and wires the tray, plugins, and commands.
 pub fn run() {
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    if arguments.first().map(String::as_str) == Some("--mcp-server") {
+        if arguments.len() != 3 || arguments[1] != "--profile" {
+            eprintln!("usage: clicky --mcp-server --profile <profile-id>");
+            std::process::exit(2);
+        }
+        if let Err(error) = service::mcp::run_stdio(&arguments[2]) {
+            eprintln!("MCP server stopped: {}", error);
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Err(e) = service::log_service::init() {
         eprintln!("failed to initialize logger: {}", e);
     } else {
@@ -150,6 +186,14 @@ pub fn run() {
         .setup(|app| {
             let state = app.state::<AppRuntimeState>();
             let _ = state.load_from_disk();
+            match service::mcp::start_desktop_session() {
+                Ok(session) => {
+                    if state.set_mcp_session(session).is_err() {
+                        warn!("MCP session state unavailable; MCP remains disabled");
+                    }
+                }
+                Err(_) => warn!("MCP desktop session unavailable; MCP remains disabled"),
+            }
             service::tray_service::setup_tray(app)?;
             Ok(())
         })
@@ -163,7 +207,8 @@ pub fn run() {
                     service::tray_service::hide_main_window(window.app_handle());
                 }
                 WindowEvent::Focused(false)
-                    if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true) =>
+                    if window.is_minimized().unwrap_or(false)
+                        || !window.is_visible().unwrap_or(true) =>
                 {
                     service::tray_service::clear_hidden_window_secrets(window.app_handle());
                 }
@@ -187,6 +232,11 @@ pub fn run() {
             controller::commands::apply_environment,
             controller::commands::get_current_env_selection,
             controller::commands::get_runtime_capabilities,
+            controller::mcp::get_mcp_settings,
+            controller::mcp::set_mcp_enabled,
+            controller::mcp::save_mcp_profile,
+            controller::mcp::revoke_mcp_profile,
+            controller::mcp::get_mcp_launch_config,
             controller::sites::list_sites,
             controller::sites::retry_site_storage,
             controller::sites::save_site,
@@ -198,8 +248,17 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
+            if matches!(event, RunEvent::Exit) {
+                if let Ok(mut conn) = storage_service::open_db() {
+                    let _ = service::mcp::set_enabled(&mut conn, false);
+                }
+            }
             #[cfg(target_os = "macos")]
-            if let RunEvent::Reopen { has_visible_windows, .. } = event {
+            if let RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } = event
+            {
                 if !has_visible_windows {
                     service::tray_service::show_main_window(app);
                 }

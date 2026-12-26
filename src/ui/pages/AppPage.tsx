@@ -7,6 +7,7 @@ import { themeLabel } from "../../utils/clickyHelpers";
 import EnvironmentPage from "./EnvironmentPage";
 import SitesPage from "./SitesPage";
 import Modal from "../components/Modal";
+import McpSettingsPanel from "./McpSettingsPanel";
 
 function Feedback({ c, modal = false }: { c: ReturnType<typeof useClickyPageModel>; modal?: boolean }) {
   const { actionFeedback, trayFeedback } = c;
@@ -70,7 +71,7 @@ function App() {
 
       <footer className="app-footer">
         {!c.ioModalOpen && !c.actionModal && <Feedback c={c} />}
-        <button onClick={openSettings}><Plug size={16} />MCP 未开启</button>
+        <button onClick={openSettings}><Plug size={16} />MCP 设置</button>
       </footer>
 
       {settings && (
@@ -79,10 +80,7 @@ function App() {
             <h2>设置</h2>
             <button className="icon-button" aria-label="关闭" onClick={() => setSettings(false)}><X size={17} /></button>
           </header>
-          <div className="settings-body">
-            <h3><Plug size={18} />MCP 服务 <small>未开启</small></h3>
-            <p>当前版本暂不提供 MCP 服务。Agent 无法通过 MCP 查询配置，环境切换可正常使用。</p>
-          </div>
+          <McpSettingsPanel />
           <Feedback c={c} modal />
         </Modal>
       )}

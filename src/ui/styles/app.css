@@ -447,8 +447,24 @@ dialog::backdrop { background: #14291f55; backdrop-filter: blur(2px); }
 
 .io-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
+
+.mcp-scope-list {
+  display: grid;
+  gap: 8px;
+  max-height: 180px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+}
+.mcp-scope-list section, .mcp-scope-list label { display: flex; align-items: center; gap: 8px; }
+.mcp-scope-list section { flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+.mcp-scope-list label { color: var(--text); font-size: 13px; }
+.mcp-scope-list small { overflow-wrap: anywhere; color: var(--muted); }
+.settings-body pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); border-radius: 8px; padding: 10px; font-size: 12px; }
 
 .preview-stats {
   display: grid;
