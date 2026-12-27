@@ -147,44 +147,69 @@ class Supervisor:
             time.sleep(0.1)
         self.confirm_pipe_eof(lifetime)
 
-    def command(self, args, *, recovery=False, output=None):
+    def command(self, args, *, operation=None, recovery=False, output=None):
         require(self.group is None, "previous writer group still active")
         require(recovery or not self.status, "setup or smoke stopped")
-        quiet = args[0] == "security"
+        security = args[0] == "security"
+        require(not security or operation in {
+            "create neutral keychain", "seed marker", "set neutral keychain settings",
+            "unlock neutral keychain", "verify marker", "set login keychain settings",
+            "unlock login keychain", "delete neutral keychain",
+        }, "security operation label missing or invalid")
+        quiet = security
         if quiet and output is None:
             output = subprocess.DEVNULL
         reader, writer = os.pipe()
         self.lifetime_confirmed = False
-        with os.fdopen(reader, "rb", buffering=0) as lifetime:
-            process = None
-            try:
+        started = time.monotonic()
+        result_status = 1
+        group_terminated = False
+        pipe_eof = False
+        try:
+            with os.fdopen(reader, "rb", buffering=0) as lifetime:
+                process = None
                 try:
-                    process = subprocess.Popen(
-                        args, start_new_session=True, pass_fds=(writer,), stdin=subprocess.DEVNULL,
-                        stdout=output, stderr=subprocess.DEVNULL if quiet else None,
-                    )
-                    self.group = process.pid
+                    try:
+                        process = subprocess.Popen(
+                            args, start_new_session=True, pass_fds=(writer,), stdin=subprocess.DEVNULL,
+                            stdout=output, stderr=subprocess.DEVNULL if quiet else None,
+                        )
+                        self.group = process.pid
+                    finally:
+                        os.close(writer)
+                    self.wait_for_group(process, args, recovery, operation)
+                    self.reap_pipe_writers(lifetime)
+                    result_status = process.returncode
+                    return result_status
                 finally:
-                    os.close(writer)
-                self.wait_for_group(process, args, recovery)
-                self.reap_pipe_writers(lifetime)
-                return process.returncode
-            finally:
-                if process is None:
-                    self.confirm_pipe_eof(lifetime)
-                    self.lifetime_confirmed = True
-                else:
-                    if process.poll() is None or self.group_exists(process.pid):
-                        self.stop_group(process)
-                    require(process.poll() is not None and not self.group_exists(process.pid),
-                            "writer group termination unconfirmed")
-                    if not self.lifetime_confirmed:
-                        self.reap_pipe_writers(lifetime)
-                    self.confirm_pipe_eof(lifetime)
-                    self.lifetime_confirmed = True
-                    self.group = None
+                    if process is None:
+                        self.confirm_pipe_eof(lifetime)
+                        pipe_eof = True
+                        self.lifetime_confirmed = True
+                    else:
+                        if process.poll() is None or self.group_exists(process.pid):
+                            self.stop_group(process)
+                        group_terminated = process.poll() is not None and not self.group_exists(process.pid)
+                        require(group_terminated, "writer group termination unconfirmed")
+                        if not self.lifetime_confirmed:
+                            self.reap_pipe_writers(lifetime)
+                        self.confirm_pipe_eof(lifetime)
+                        pipe_eof = True
+                        self.lifetime_confirmed = True
+                        self.group = None
+                        if process.returncode is not None:
+                            result_status = process.returncode
+        finally:
+            if security:
+                elapsed = time.monotonic() - started
+                print(
+                    f"security operation={operation} elapsed_seconds={elapsed:.3f} "
+                    f"status={result_status} process_group_terminated={str(group_terminated).lower()} "
+                    f"pipe_eof={str(pipe_eof).lower()}", file=sys.stderr,
+                )
 
-    def wait_for_group(self, process, args, recovery):
+    def wait_for_group(self, process, args, recovery, operation=None):
+        stage = operation if args[0] == "security" else args[0]
         # Recovery reads and unregister have a bounded chance to finish even
         # when cancellation is pending. Ordinary writers stop on cancellation.
         deadline = None
@@ -195,14 +220,14 @@ class Supervisor:
                 if self.cancelled and not recovery:
                     break
                 if deadline is not None and time.monotonic() >= deadline:
-                    self.failure(args[0], RuntimeError("command timed out"))
+                    self.failure(stage, RuntimeError("command timed out"))
                     break
                 time.sleep(0.05)
             if process.returncode:
-                self.failure(args[0], subprocess.CalledProcessError(process.returncode, args))
+                self.failure(stage, subprocess.CalledProcessError(process.returncode, args))
         finally:
             if process.poll() is None or self.group_exists(process.pid):
-                self.failure(args[0], RuntimeError("stopping remaining writer processes"))
+                self.failure(stage, RuntimeError("stopping remaining writer processes"))
                 self.stop_group(process)
 
 
@@ -245,7 +270,7 @@ class Fixture:
                 with tempfile.TemporaryFile(dir=os.environ["RUNNER_TEMP"]) as result:
                     rc = self.supervisor.command(
                         ["security", "find-generic-password", *self.marker, "-w", path],
-                        recovery=True, output=result,
+                        operation="verify marker", recovery=True, output=result,
                     )
                     result.seek(0)
                     expected = self.value.encode() + b"\n"
@@ -263,12 +288,12 @@ class Fixture:
             if fd is not None:
                 os.close(fd)
 
-    def write(self, path, args, *, seed=False):
+    def write(self, path, args, *, seed=False, operation=None):
         # Only the supervised command and its in-group descendants may write
         # in this private per-job HOME. Check both names at the boundaries.
         other = self.login if path == self.neutral else self.neutral
         require(self.owned(path) and entry(other) is None, "unexpected pre-command database")
-        rc = self.supervisor.command(args)
+        rc = self.supervisor.command(args, operation=operation)
         self.check_directories()
         require(entry(other) is None, "other database name appeared during command")
         if not self.owned(path):
@@ -295,7 +320,8 @@ class Fixture:
         self.check_directories()
         require(entry(self.neutral) is None and entry(self.login) is None, "keychain path occupied")
 
-        self.supervisor.command(["security", "create-keychain", "-p", "", self.neutral])
+        self.supervisor.command(["security", "create-keychain", "-p", "", self.neutral],
+                                operation="create neutral keychain")
         if entry(self.neutral) is not None:
             self.pin(self.neutral)
         if self.supervisor.status:
@@ -304,21 +330,25 @@ class Fixture:
         self.marker = ["-s", "clicky-ci-fixture", "-a", secrets.token_hex(24)]
         self.value = secrets.token_hex(32)
         self.write(self.neutral, ["security", "add-generic-password", *self.marker,
-                                  "-w", self.value, self.neutral], seed=True)
+                                  "-w", self.value, self.neutral], seed=True, operation="seed marker")
         for args in (["set-keychain-settings", "-lut", "21600"], ["unlock-keychain", "-p", ""]):
             if self.supervisor.status:
                 return
-            self.write(self.neutral, ["security", *args, self.neutral])
+            self.write(self.neutral, ["security", *args, self.neutral], operation=(
+                "set neutral keychain settings" if args[0] == "set-keychain-settings"
+                else "unlock neutral keychain"))
         if self.supervisor.status:
             return
         self.transfer(self.neutral, self.login)
         # The final login-keychain path is the one opened by the Rust adapter.
         # Reapply settings and unlock after the move so the native API receives
         # the same confirmed state as the smoke's exact-path open.
-        self.write(self.login, ["security", "set-keychain-settings", "-lut", "21600", self.login])
+        self.write(self.login, ["security", "set-keychain-settings", "-lut", "21600", self.login],
+                   operation="set login keychain settings")
         if self.supervisor.status:
             return
-        self.write(self.login, ["security", "unlock-keychain", "-p", "", self.login])
+        self.write(self.login, ["security", "unlock-keychain", "-p", "", self.login],
+                   operation="unlock login keychain")
         if self.supervisor.status:
             return
         self.write(self.login, ["cargo", "test", "--locked", "--", "--test-threads=1"])
@@ -342,7 +372,8 @@ class Fixture:
                 self.supervisor.attempt("restore creation name", self.transfer, self.login, self.neutral)
             if self.owned(self.neutral):
                 self.supervisor.attempt("unregister keychain", self.supervisor.command,
-                                        ["security", "delete-keychain", self.neutral], recovery=True)
+                                        ["security", "delete-keychain", self.neutral],
+                                        operation="delete neutral keychain", recovery=True)
                 require(self.supervisor.group is None, "unregister group termination unconfirmed")
                 require(self.supervisor.lifetime_confirmed,
                         "unregister pipe EOF confirmation missing; cleanup withheld")
@@ -360,6 +391,72 @@ class Fixture:
         if self.file is not None:
             require(os.fstat(self.file).st_nlink == 0, "owned file still linked elsewhere")
         shutil.rmtree(self.home)
+
+
+def self_test_observability():
+    class FakeProcess:
+        pid = 912345
+        returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+    supervisor = Supervisor()
+    supervisor.wait_for_group = lambda process, _args, _recovery, _operation: None
+    supervisor.reap_pipe_writers = lambda lifetime: None
+    supervisor.confirm_pipe_eof = lambda lifetime: None
+    supervisor.group_exists = lambda _pid: False
+    real_popen = subprocess.Popen
+    captured = []
+
+    def fake_popen(*_args, **_kwargs):
+        return FakeProcess()
+
+    try:
+        subprocess.Popen = fake_popen
+        real_stderr = sys.stderr
+        sys.stderr = tempfile.TemporaryFile(mode="w+t")
+        try:
+            rc = supervisor.command(
+                ["security", "synthetic-operation", "secret-argument"],
+                operation="verify marker", recovery=True,
+            )
+            sys.stderr.seek(0)
+            captured.append(sys.stderr.read())
+        finally:
+            sys.stderr.close()
+            sys.stderr = real_stderr
+    finally:
+        subprocess.Popen = real_popen
+    require(rc == 0 and supervisor.lifetime_confirmed,
+            "synthetic security command did not complete its lifetime gates")
+    record = captured[0]
+    require("operation=verify marker" in record and "elapsed_seconds=" in record
+            and "status=0" in record and "process_group_terminated=true" in record
+            and "pipe_eof=true" in record,
+            "security observability record omitted operation or lifecycle evidence")
+    require("secret-argument" not in record and "synthetic-operation" not in record,
+            "security observability record exposed command arguments")
+
+    timeout_supervisor = Supervisor()
+    stuck = FakeProcess()
+    stuck.returncode = None
+    clock = [0.0]
+    real_monotonic, real_sleep = time.monotonic, time.sleep
+    failures = []
+    timeout_supervisor.failure = lambda stage, exc: failures.append((stage, str(exc)))
+    timeout_supervisor.group_exists = lambda _pid: False
+    timeout_supervisor.stop_group = lambda process: setattr(process, "returncode", -signal.SIGKILL)
+    try:
+        time.monotonic = lambda: clock[0]
+        time.sleep = lambda _seconds: clock.__setitem__(0, clock[0] + 31)
+        timeout_supervisor.wait_for_group(stuck, ["security", "ignored"], False, "unlock login keychain")
+    finally:
+        time.monotonic, time.sleep = real_monotonic, real_sleep
+    require(any(stage == "unlock login keychain" and detail == "command timed out"
+                for stage, detail in failures),
+            "synthetic security timeout was not attributed to its operation")
+    print("self-test: security operation label, timeout attribution, group termination, and pipe EOF confirmed")
 
 
 def self_test_escaped_writer():
@@ -479,6 +576,10 @@ def self_test_escaped_writer():
 
 
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        self_test_observability()
+        self_test_escaped_writer()
+        return 0
     if sys.argv[1:] == ["--self-test-escaped-writer"]:
         self_test_escaped_writer()
         return 0
