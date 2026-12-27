@@ -182,21 +182,6 @@ jobs:
             rm -rf "$dir"
           fi
 
-      - name: Create isolated macOS login keychain
-        if: runner.os == 'macOS'
-        env:
-          HOME: ${{ runner.temp }}/clicky-native-home
-        run: |
-          mkdir -p "$HOME/Library/Keychains"
-          keychain_path="$HOME/Library/Keychains/login.keychain-db"
-          set +x
-          # Try an empty passphrase for unlock failures only on throwaway hosted runners with synthetic credentials.
-          kc_phrase=""
-          security create-keychain -p "$kc_phrase" "$keychain_path"
-          test -f "$keychain_path"
-          security set-keychain-settings -lut 21600 "$keychain_path"
-          security unlock-keychain -p "$kc_phrase" "$keychain_path"
-
       - name: Full serial Rust tests (Windows native credential smoke)
         if: runner.os == 'Windows'
         working-directory: src-tauri
@@ -207,22 +192,10 @@ jobs:
       - name: Full serial Rust tests (isolated macOS native credential smoke)
         if: runner.os == 'macOS'
         working-directory: src-tauri
+        shell: bash
         env:
-          CLICKY_NATIVE_HOME: ${{ runner.temp }}/clicky-native-home
           CLICKY_NATIVE_CREDENTIAL_SMOKE: "1"
-        run: |
-          original_home="$HOME"
-          cargo_home="${CARGO_HOME:-$original_home/.cargo}"
-          rustup_home="${RUSTUP_HOME:-$original_home/.rustup}"
-          HOME="$CLICKY_NATIVE_HOME" CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" cargo test --locked -- --test-threads=1
-
-      - name: Remove isolated macOS login keychain
-        if: always() && runner.os == 'macOS'
-        env:
-          CLICKY_NATIVE_HOME: ${{ runner.temp }}/clicky-native-home
-        run: |
-          security delete-keychain "$CLICKY_NATIVE_HOME/Library/Keychains/login.keychain-db" || true
-          rm -rf "$CLICKY_NATIVE_HOME"
+        run: exec python3 ../.github/scripts/macos_native_smoke.py
 
 
   bundle:
