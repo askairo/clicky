@@ -47,40 +47,131 @@ jobs:
         run: cargo check --locked
 
       - name: Probe disposable macOS keychains
+        id: keychain_probe
         if: runner.os == 'macOS'
         continue-on-error: true
+        shell: bash
         env:
           HOME: ${{ runner.temp }}/clicky-native-home
         run: |
           set +x
+          umask 077
           mkdir -p "$HOME/Library/Keychains"
-          probe_command() {
-            local status=0 exists=false
-            security "$@" "$probe_path" >/dev/null 2>&1 || status=$?
-            if test -f "$probe_path"; then exists=true; fi
-            printf '%s %s exit=%s exists=%s\n' "$variant" "$1" "$status" "$exists"
+          dir="$(mktemp -d "$RUNNER_TEMP/clicky-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.XXXXXXXX")"
+          cat > "$dir/helpers" <<'BASH'
+          snapshot() {
+            local phase=$1 cmd rc equal
+            for cmd in list-keychains default-keychain; do
+              rc=0
+              security "$cmd" -d user > "$dir/$cmd.current" 2>/dev/null || rc=$?
+              if [[ $phase == baseline && $rc == 0 ]]; then
+                cp "$dir/$cmd.current" "$dir/$cmd.base"
+              fi
+              equal=false
+              if [[ $rc == 0 ]] && cmp -s "$dir/$cmd.base" "$dir/$cmd.current"; then
+                equal=true
+              elif [[ $phase == baseline || $phase == cleanup ]]; then
+                independent=false
+              fi
+              echo "$cell $phase $cmd exit=$rc baseline_equal=$equal"
+            done
           }
-          random_phrase="$(openssl rand -hex 32)"
-          for variant in random empty; do
-            probe_path="$RUNNER_TEMP/clicky-probe-$variant.keychain-db"
+
+          absent() { [[ ! -e "$kc" && ! -L "$kc" ]]; }
+
+          report() {
+            local exists=true
+            if absent; then exists=false; fi
+            echo "$cell $1 exit=$2 exists=$exists"
+          }
+
+          cleanup() {
+            local rc=0
+            [[ -s "$dir/created" ]] || return 0
+            IFS= read -r kc < "$dir/created"
+            if ! absent; then
+              security delete-keychain "$kc" >/dev/null 2>&1 || rc=$?
+              report delete "$rc"
+            fi
+            rc=0
+            rm -f "$kc" 2>/dev/null || rc=$?
+            report rm "$rc"
+            if absent; then
+              : > "$dir/created"
+            else
+              independent=false
+            fi
+            snapshot cleanup
+          }
+          BASH
+          source "$dir/helpers"
+          echo "directory=$dir" >> "$GITHUB_OUTPUT"
+          trap cleanup EXIT
+
+          probe_command() {
+            status=0
+            security "$@" "$kc" >/dev/null 2>&1 || status=$?
+            report "$1" "$status"
+          }
+
+          independent=true
+          cell=matrix
+          snapshot baseline
+          keys="$HOME/Library/Keychains"
+          for cell in D-empty D-random B-empty C-empty A-empty; do
+            if [[ $independent != true ]]; then
+              echo "$cell skipped"
+              continue
+            fi
+            case "$cell" in
+              D-*) kc="$keys/login.keychain-db" ;;
+              B-*) kc="$RUNNER_TEMP/login.keychain-db" ;;
+              C-*) kc="$keys/clicky-probe-neutral.keychain-db" ;;
+              A-*) kc="$RUNNER_TEMP/clicky-probe-neutral.keychain-db" ;;
+            esac
             phrase=""
-            if [[ "$variant" == random ]]; then phrase="$random_phrase"; fi
+            if [[ $cell == D-random ]]; then phrase="$(openssl rand -hex 32)"; fi
+            if ! absent; then
+              echo "$cell skipped exists=true"
+              continue
+            fi
             probe_command create-keychain -p "$phrase"
+            # Include partial files left by a failed create on an initially absent path.
+            if ! absent; then printf '%s\n' "$kc" > "$dir/created"; fi
+            if [[ $status != 0 || ! -f "$kc" ]]; then
+              snapshot created
+              if absent; then snapshot cleanup; else cleanup; fi
+              continue
+            fi
+            snapshot created
             probe_command set-keychain-settings -lut 21600
+            snapshot settings-before-unlock
             probe_command unlock-keychain -p "$phrase"
+            snapshot after-unlock
+            probe_command lock-keychain
+            snapshot locked-before-reunlock
+            probe_command unlock-keychain -p "$phrase"
+            snapshot after-reunlock
+            cleanup
           done
 
       - name: Remove disposable macOS keychains
         if: always() && runner.os == 'macOS'
+        continue-on-error: true
+        shell: bash
         env:
           HOME: ${{ runner.temp }}/clicky-native-home
+          PROBE_DIR: ${{ steps.keychain_probe.outputs.directory }}
         run: |
           set +x
-          for variant in random empty; do
-            probe_path="$RUNNER_TEMP/clicky-probe-$variant.keychain-db"
-            security delete-keychain "$probe_path" >/dev/null 2>&1 || true
-            rm -f "$probe_path" || echo "$variant probe cleanup failed"
-          done
+          dir="$PROBE_DIR"
+          [[ -n "$dir" ]] || exit 0
+          source "$dir/helpers"
+          cell=final
+          cleanup
+          if [[ ! -s "$dir/created" ]]; then
+            rm -rf "$dir"
+          fi
 
       - name: Create isolated macOS login keychain
         if: runner.os == 'macOS'
