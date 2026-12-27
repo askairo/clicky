@@ -340,14 +340,10 @@ class Fixture:
         if self.supervisor.status:
             return
         self.transfer(self.neutral, self.login)
-        # The Rust adapter opens this exact path and checks that it is unlocked
-        # and readable; it does not depend on keychain timeout settings. Verify
-        # the marker at the final path before unlocking it for the native smoke.
-        self.pin(self.login, verify_marker=True)
-        self.write(self.login, ["security", "unlock-keychain", "-p", "", self.login],
-                   operation="unlock login keychain")
-        if self.supervisor.status:
-            return
+        # The marker was verified on this pinned database before the exclusive
+        # rename. Confirm the exact login path still names that same file; the
+        # native test performs the first post-transfer keychain operation.
+        self.pin(self.login)
         self.write(self.login, ["cargo", "test", "--locked", "--", "--test-threads=1"])
 
     def verify_home_removed(self):
@@ -518,6 +514,35 @@ def self_test_cleanup_evidence():
                     f"cleanup removed protected paths with unconfirmed {failure_kind}")
             os.close(fixture.file)
     print("self-test: positive cleanup/HOME evidence and group/EOF cleanup withholding confirmed")
+
+
+def self_test_post_transfer_filesystem_pin():
+    with tempfile.TemporaryDirectory(prefix="clicky-post-transfer-pin-") as root:
+        home = Path(root) / "private-home"
+        library = home / "Library"
+        keys = library / "Keychains"
+        keys.mkdir(parents=True, mode=0o700)
+        for path in (home, library, keys):
+            path.chmod(0o700)
+        supervisor = Supervisor()
+
+        def reject_command(*_args, **_kwargs):
+            raise AssertionError("post-transfer filesystem pin issued a command")
+
+        supervisor.command = reject_command
+        fixture = Fixture(home, supervisor)
+        fixture.directories = {path: path.lstat() for path in (home, library, keys)}
+        fixture.neutral.write_bytes(b"synthetic database identity fixture")
+        fixture.pin(fixture.neutral)
+        original = os.fstat(fixture.file)
+        fixture.transfer(fixture.neutral, fixture.login)
+        fixture.pin(fixture.login)
+        require(fixture.owned(fixture.login) and entry(fixture.neutral) is None
+                and os.path.samestat(original, os.fstat(fixture.file)),
+                "post-transfer filesystem identity was not preserved")
+        os.close(fixture.file)
+        fixture.file = None
+    print("self-test: post-transfer login pin verified by filesystem identity without command")
 
 
 def self_test_observability():
@@ -708,6 +733,7 @@ def main():
         self_test_escaped_writer()
         self_test_cleanup_evidence()
         self_test_partial_setup_cleanup()
+        self_test_post_transfer_filesystem_pin()
         return 0
     if sys.argv[1:] == ["--self-test-escaped-writer"]:
         self_test_escaped_writer()
