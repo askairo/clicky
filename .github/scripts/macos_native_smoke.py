@@ -340,13 +340,10 @@ class Fixture:
         if self.supervisor.status:
             return
         self.transfer(self.neutral, self.login)
-        # The final login-keychain path is the one opened by the Rust adapter.
-        # Reapply settings and unlock after the move so the native API receives
-        # the same confirmed state as the smoke's exact-path open.
-        self.write(self.login, ["security", "set-keychain-settings", "-lut", "21600", self.login],
-                   operation="set login keychain settings")
-        if self.supervisor.status:
-            return
+        # The Rust adapter opens this exact path and checks that it is unlocked
+        # and readable; it does not depend on keychain timeout settings. Verify
+        # the marker at the final path before unlocking it for the native smoke.
+        self.pin(self.login, verify_marker=True)
         self.write(self.login, ["security", "unlock-keychain", "-p", "", self.login],
                    operation="unlock login keychain")
         if self.supervisor.status:
@@ -355,18 +352,37 @@ class Fixture:
 
     def verify_home_removed(self):
         require(entry(self.home) is None, "private HOME still present")
+        print("cleanup evidence: private HOME absent")
 
     def cleanup(self):
         require(self.locked, "cleanup withheld without exclusive HOME lock")
         require(self.supervisor.group is None, "cleanup withheld while writer termination is unconfirmed")
         require(self.supervisor.lifetime_confirmed, "cleanup withheld without pipe EOF confirmation")
-        self.check_directories()
         if self.keys not in self.directories:
-            # Setup stopped before both directories were claimed. Remove only empty ones.
+            # Setup stopped before Keychains was claimed. Remove only the
+            # recorded empty directories, checking each pinned identity first.
             for path in reversed(self.directories):
-                self.supervisor.attempt("remove empty directory", path.rmdir)
+                expected = self.directories[path]
+                current = entry(path)
+                if not (current and stat.S_ISDIR(current.st_mode)
+                        and current.st_uid == os.getuid() and current.st_mode & 0o077 == 0
+                        and os.path.samestat(expected, current)):
+                    self.supervisor.failure("remove empty directory",
+                                            RuntimeError("fixture directory changed"))
+                    return
+                try:
+                    path.rmdir()
+                except OSError as exc:
+                    self.supervisor.failure("remove empty directory", exc)
+                    return
+                if entry(path) is not None:
+                    self.supervisor.failure("remove empty directory",
+                                            RuntimeError("directory still present after removal"))
+                    return
+            print("cleanup evidence: partial-setup private HOME removed")
             return
 
+        self.check_directories()
         if self.file is not None:
             if self.owned(self.login):
                 self.supervisor.attempt("restore creation name", self.transfer, self.login, self.neutral)
@@ -391,6 +407,117 @@ class Fixture:
         if self.file is not None:
             require(os.fstat(self.file).st_nlink == 0, "owned file still linked elsewhere")
         shutil.rmtree(self.home)
+        require(entry(self.home) is None, "private HOME still present after removal")
+        print("cleanup evidence: owned keychain paths absent; private HOME removed")
+
+
+def self_test_partial_setup_cleanup():
+    with tempfile.TemporaryDirectory(prefix="clicky-partial-setup-") as root:
+        home = Path(root) / "private-home"
+        library = home / "Library"
+        library.mkdir(parents=True, mode=0o700)
+        home.chmod(0o700)
+        library.chmod(0o700)
+        supervisor = Supervisor()
+        fixture = Fixture(home, supervisor)
+        fixture.directories = {path: path.lstat() for path in (home, library)}
+        fixture.locked = True
+        fixture.cleanup()
+        fixture.verify_home_removed()
+        require(entry(home) is None and supervisor.status == 0,
+                "partial-setup cleanup did not remove owned HOME")
+
+    with tempfile.TemporaryDirectory(prefix="clicky-partial-foreign-") as root:
+        home = Path(root) / "private-home"
+        library = home / "Library"
+        library.mkdir(parents=True, mode=0o700)
+        home.chmod(0o700)
+        library.chmod(0o700)
+        foreign = library / "foreign-entry"
+        foreign.write_text("preserve")
+        supervisor = Supervisor()
+        fixture = Fixture(home, supervisor)
+        fixture.directories = {path: path.lstat() for path in (home, library)}
+        fixture.locked = True
+        fixture.cleanup()
+        require(home.is_dir() and foreign.read_text() == "preserve" and supervisor.status != 0,
+                "partial-setup cleanup changed foreign contents or hid failure")
+
+    with tempfile.TemporaryDirectory(prefix="clicky-partial-replaced-") as root:
+        home = Path(root) / "private-home"
+        library = home / "Library"
+        library.mkdir(parents=True, mode=0o700)
+        home.chmod(0o700)
+        library.chmod(0o700)
+        supervisor = Supervisor()
+        fixture = Fixture(home, supervisor)
+        fixture.directories = {path: path.lstat() for path in (home, library)}
+        fixture.locked = True
+        library.rmdir()
+        library.mkdir(mode=0o700)
+        replacement = library / "foreign-entry"
+        replacement.write_text("preserve")
+        fixture.cleanup()
+        require(home.is_dir() and replacement.read_text() == "preserve" and supervisor.status != 0,
+                "partial-setup cleanup removed an unowned replacement or hid failure")
+    print("self-test: partial-setup HOME removal and foreign-path preservation confirmed")
+
+
+def self_test_cleanup_evidence():
+    with tempfile.TemporaryDirectory(prefix="clicky-cleanup-test-") as root:
+        home = Path(root) / "private-home"
+        keys = home / "Library" / "Keychains"
+        keys.mkdir(parents=True, mode=0o700)
+        for directory in (home, home / "Library", keys):
+            directory.chmod(0o700)
+        neutral = keys / "clicky-probe-neutral.keychain-db"
+        neutral.write_bytes(b"synthetic keychain")
+        supervisor = Supervisor()
+        fixture = Fixture(home, supervisor)
+        fixture.directories = {path: path.lstat() for path in (home, home / "Library", keys)}
+        fixture.file = os.open(neutral, os.O_RDONLY | os.O_NOFOLLOW)
+        fixture.locked = True
+
+        def delete_synthetic_keychain(*_args, **_kwargs):
+            neutral.unlink()
+            return 0
+
+        supervisor.command = delete_synthetic_keychain
+        fixture.cleanup()
+        fixture.verify_home_removed()
+        require(entry(home) is None and supervisor.status == 0,
+                "synthetic successful cleanup did not attest HOME removal")
+        os.close(fixture.file)
+
+    for failure_kind in ("group", "eof"):
+        with tempfile.TemporaryDirectory(prefix="clicky-cleanup-guard-") as root:
+            home = Path(root) / "private-home"
+            keys = home / "Library" / "Keychains"
+            keys.mkdir(parents=True, mode=0o700)
+            for directory in (home, home / "Library", keys):
+                directory.chmod(0o700)
+            neutral = keys / "clicky-probe-neutral.keychain-db"
+            neutral.write_bytes(b"synthetic keychain")
+            supervisor = Supervisor()
+            fixture = Fixture(home, supervisor)
+            fixture.directories = {path: path.lstat() for path in (home, home / "Library", keys)}
+            fixture.file = os.open(neutral, os.O_RDONLY | os.O_NOFOLLOW)
+            fixture.locked = True
+            if failure_kind == "group":
+                supervisor.group = 912346
+            else:
+                supervisor.lifetime_confirmed = False
+            try:
+                fixture.cleanup()
+            except RuntimeError:
+                pass
+            else:
+                raise RuntimeError(f"cleanup passed with unconfirmed {failure_kind}")
+            require(home.is_dir() and fixture.owned(neutral)
+                    and neutral.read_bytes() == b"synthetic keychain",
+                    f"cleanup removed protected paths with unconfirmed {failure_kind}")
+            os.close(fixture.file)
+    print("self-test: positive cleanup/HOME evidence and group/EOF cleanup withholding confirmed")
 
 
 def self_test_observability():
@@ -579,6 +706,8 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         self_test_observability()
         self_test_escaped_writer()
+        self_test_cleanup_evidence()
+        self_test_partial_setup_cleanup()
         return 0
     if sys.argv[1:] == ["--self-test-escaped-writer"]:
         self_test_escaped_writer()
