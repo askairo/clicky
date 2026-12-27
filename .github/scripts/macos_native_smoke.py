@@ -312,6 +312,15 @@ class Fixture:
         if self.supervisor.status:
             return
         self.transfer(self.neutral, self.login)
+        # The final login-keychain path is the one opened by the Rust adapter.
+        # Reapply settings and unlock after the move so the native API receives
+        # the same confirmed state as the smoke's exact-path open.
+        self.write(self.login, ["security", "set-keychain-settings", "-lut", "21600", self.login])
+        if self.supervisor.status:
+            return
+        self.write(self.login, ["security", "unlock-keychain", "-p", "", self.login])
+        if self.supervisor.status:
+            return
         self.write(self.login, ["cargo", "test", "--locked", "--", "--test-threads=1"])
 
     def verify_home_removed(self):

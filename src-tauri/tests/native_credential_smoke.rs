@@ -46,10 +46,11 @@ fn native_credential_store_write_read_update_delete() {
     }
 
     let reference = format!("m4-native-smoke-{}", Uuid::new_v4());
-    assert!(
-        matches!(vault::read(&reference), Ok(None)),
-        "generated native credential reference must be absent before write"
-    );
+    match vault::read(&reference) {
+        Ok(None) => {}
+        Ok(Some(_)) => panic!("generated native credential reference already exists"),
+        Err(error) => panic!("generated native credential absence could not be confirmed: {error}"),
+    }
 
     let mut cleanup = Cleanup {
         reference: reference.clone(),
