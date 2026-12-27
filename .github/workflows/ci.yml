@@ -60,15 +60,24 @@ jobs:
           dir="$(mktemp -d "$RUNNER_TEMP/clicky-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.XXXXXXXX")"
           cat > "$dir/helpers" <<'BASH'
           snapshot() {
-            local phase=$1 cmd rc equal
+            local phase=$1 cmd rc equal base current
+            umask 077
             for cmd in list-keychains default-keychain; do
+              base="$dir/$cmd.base"
+              current="$dir/$cmd.current"
               rc=0
-              security "$cmd" -d user > "$dir/$cmd.current" 2>/dev/null || rc=$?
-              if [[ $phase == baseline && $rc == 0 ]]; then
-                cp "$dir/$cmd.current" "$dir/$cmd.base"
+              security "$cmd" -d user > "$current.stdout" 2> "$current.stderr" || rc=$?
+              printf '%s\n' "$rc" > "$current.status"
+              if [[ $phase == baseline ]]; then
+                cp "$current.stdout" "$base.stdout"
+                cp "$current.stderr" "$base.stderr"
+                cp "$current.status" "$base.status"
               fi
               equal=false
-              if [[ $rc == 0 ]] && cmp -s "$dir/$cmd.base" "$dir/$cmd.current"; then
+              if [[ $rc == 0 || ( $cmd == default-keychain && $rc == 1 ) ]] &&
+                 cmp -s "$base.status" "$current.status" &&
+                 cmp -s "$base.stdout" "$current.stdout" &&
+                 cmp -s "$base.stderr" "$current.stderr"; then
                 equal=true
               elif [[ $phase == baseline || $phase == cleanup ]]; then
                 independent=false
