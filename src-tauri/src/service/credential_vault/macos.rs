@@ -72,13 +72,48 @@ fn status(code: i32) -> Result<(), KeychainError> {
     }
 }
 
-struct SecurityFramework;
+#[cfg(debug_assertions)]
+fn hosted_smoke(reference: &str) -> bool {
+    reference
+        .strip_prefix("m4-native-smoke-")
+        .is_some_and(|id| {
+            id.len() == 36
+                && uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.get_version_num() == 4)
+        })
+        && std::env::var("CLICKY_NATIVE_CREDENTIAL_SMOKE").as_deref() == Ok("1")
+        && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+        && std::env::current_exe().is_ok_and(|exe| {
+            exe.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("native_credential_smoke-"))
+        })
+}
+
+struct SecurityFramework {
+    // Each vault operation opens one scope and rechecks it only on item-not-found.
+    #[cfg(debug_assertions)]
+    smoke_checked: Option<std::cell::Cell<bool>>,
+}
 
 impl SecurityFramework {
-    fn find_item(scope: &OwnedRef, reference: &str) -> Result<OwnedRef, KeychainError> {
+    fn status(&self, _stage: &'static str, code: i32) -> Result<(), KeychainError> {
+        #[cfg(debug_assertions)]
+        if self.smoke_checked.is_some() {
+            eprintln!("native credential smoke stage={_stage} OSStatus={code}");
+        }
+        status(code)
+    }
+
+    fn find_item(
+        &self,
+        scope: &OwnedRef,
+        reference: &str,
+        stage: &'static str,
+    ) -> Result<OwnedRef, KeychainError> {
         let mut item = null_mut();
         // Item-handle lookup for update/delete does not request the password data.
-        status(unsafe {
+        self.status(stage, unsafe {
             SecKeychainFindGenericPassword(
                 scope.0.as_ptr(),
                 SERVICE.len() as u32,
@@ -111,7 +146,9 @@ impl KeychainApi for SecurityFramework {
         let path =
             CString::new(path.as_os_str().as_bytes()).map_err(|_| KeychainError::Unavailable)?;
         let mut keychain = null_mut();
-        status(unsafe { SecKeychainOpen(path.as_ptr(), &mut keychain) })?;
+        self.status("SecKeychainOpen", unsafe {
+            SecKeychainOpen(path.as_ptr(), &mut keychain)
+        })?;
         NonNull::new(keychain)
             .map(OwnedRef)
             .ok_or(KeychainError::Unavailable)
@@ -119,7 +156,21 @@ impl KeychainApi for SecurityFramework {
 
     fn check_readable(&self, scope: &OwnedRef) -> Result<(), KeychainError> {
         let mut flags = 0;
-        status(unsafe { SecKeychainGetStatus(scope.0.as_ptr(), &mut flags) })?;
+        let code = unsafe { SecKeychainGetStatus(scope.0.as_ptr(), &mut flags) };
+        #[cfg(debug_assertions)]
+        if let Some(checked) = &self.smoke_checked {
+            let stage = if checked.replace(true) {
+                "SecKeychainGetStatus.recheck"
+            } else {
+                "SecKeychainGetStatus.initial"
+            };
+            if code == 0 {
+                eprintln!("native credential smoke stage={stage} OSStatus={code} flags={flags}");
+            } else {
+                eprintln!("native credential smoke stage={stage} OSStatus={code}");
+            }
+        }
+        status(code)?;
         if flags & SEC_UNLOCKED_AND_READABLE == SEC_UNLOCKED_AND_READABLE {
             Ok(())
         } else {
@@ -128,7 +179,7 @@ impl KeychainApi for SecurityFramework {
     }
 
     fn add(&self, scope: &OwnedRef, reference: &str, password: &str) -> Result<(), KeychainError> {
-        status(unsafe {
+        self.status("SecKeychainAddGenericPassword", unsafe {
             SecKeychainAddGenericPassword(
                 scope.0.as_ptr(),
                 SERVICE.len() as u32,
@@ -145,7 +196,7 @@ impl KeychainApi for SecurityFramework {
     fn copy(&self, scope: &OwnedRef, reference: &str) -> Result<String, KeychainError> {
         let mut length = 0;
         let mut data = null_mut();
-        status(unsafe {
+        self.status("SecKeychainFindGenericPassword.read", unsafe {
             SecKeychainFindGenericPassword(
                 scope.0.as_ptr(),
                 SERVICE.len() as u32,
@@ -163,7 +214,9 @@ impl KeychainApi for SecurityFramework {
         let password = std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| KeychainError::Denied);
-        unsafe { SecKeychainItemFreeContent(null_mut(), data.as_ptr()) };
+        let _ = self.status("SecKeychainItemFreeContent", unsafe {
+            SecKeychainItemFreeContent(null_mut(), data.as_ptr())
+        });
         password
     }
 
@@ -173,8 +226,8 @@ impl KeychainApi for SecurityFramework {
         reference: &str,
         password: &str,
     ) -> Result<(), KeychainError> {
-        let item = Self::find_item(scope, reference)?;
-        status(unsafe {
+        let item = self.find_item(scope, reference, "SecKeychainFindGenericPassword.update")?;
+        self.status("SecKeychainItemModifyAttributesAndData", unsafe {
             SecKeychainItemModifyAttributesAndData(
                 item.0.as_ptr(),
                 null(),
@@ -185,11 +238,17 @@ impl KeychainApi for SecurityFramework {
     }
 
     fn delete(&self, scope: &OwnedRef, reference: &str) -> Result<(), KeychainError> {
-        let item = Self::find_item(scope, reference)?;
-        match status(unsafe { SecKeychainItemDelete(item.0.as_ptr()) }) {
+        let item = self.find_item(scope, reference, "SecKeychainFindGenericPassword.delete")?;
+        match self.status("SecKeychainItemDelete", unsafe {
+            SecKeychainItemDelete(item.0.as_ptr())
+        }) {
             Err(KeychainError::ItemNotFound) => {
                 // Only a fresh query in the opened login keychain can confirm absence.
-                Self::find_item(scope, reference)?;
+                self.find_item(
+                    scope,
+                    reference,
+                    "SecKeychainFindGenericPassword.delete_recheck",
+                )?;
                 Err(KeychainError::Denied)
             }
             result => result,
@@ -197,21 +256,25 @@ impl KeychainApi for SecurityFramework {
     }
 }
 
-fn login_keychain() -> Result<LoginKeychain<SecurityFramework>, VaultError> {
+fn login_keychain(_reference: &str) -> Result<LoginKeychain<SecurityFramework>, VaultError> {
     let home = dirs::home_dir().ok_or(VaultError::Unavailable)?;
-    Ok(LoginKeychain::new(SecurityFramework, &home))
+    let api = SecurityFramework {
+        #[cfg(debug_assertions)]
+        smoke_checked: hosted_smoke(_reference).then(|| std::cell::Cell::new(false)),
+    };
+    Ok(LoginKeychain::new(api, &home))
 }
 
 impl CredentialVault for SystemCredentialVault {
     fn write(&self, reference: &str, password: &str) -> Result<(), VaultError> {
-        login_keychain()?.write(reference, password)
+        login_keychain(reference)?.write(reference, password)
     }
 
     fn read(&self, reference: &str) -> Result<String, VaultError> {
-        login_keychain()?.read(reference)
+        login_keychain(reference)?.read(reference)
     }
 
     fn delete(&self, reference: &str) -> Result<(), VaultError> {
-        login_keychain()?.delete(reference)
+        login_keychain(reference)?.delete(reference)
     }
 }
