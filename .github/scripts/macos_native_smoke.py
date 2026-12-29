@@ -307,6 +307,12 @@ class Fixture:
         rename_exclusive(source, destination)
         require(entry(source) is None and self.owned(destination), "transfer not confirmed")
 
+    def login_identity(self):
+        require(self.owned(self.login) and entry(self.neutral) is None, "login pin mismatch")
+        pinned = os.fstat(self.file)
+        require(pinned.st_nlink == 1, "unexpected login link count")
+        return f"{pinned.st_dev}:{pinned.st_ino}"
+
     def run(self):
         self.directories[self.home] = self.home.lstat()
         self.lock = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -344,7 +350,11 @@ class Fixture:
         # rename. Confirm the exact login path still names that same file; the
         # native test performs the first post-transfer keychain operation.
         self.pin(self.login)
-        self.write(self.login, ["cargo", "test", "--locked", "--", "--test-threads=1"])
+        os.environ["CLICKY_LOGIN_IDENTITY"] = self.login_identity()
+        try:
+            self.write(self.login, ["cargo", "test", "--locked", "--", "--test-threads=1"])
+        finally:
+            os.environ.pop("CLICKY_LOGIN_IDENTITY", None)
 
     def verify_home_removed(self):
         require(entry(self.home) is None, "private HOME still present")
@@ -540,6 +550,8 @@ def self_test_post_transfer_filesystem_pin():
         require(fixture.owned(fixture.login) and entry(fixture.neutral) is None
                 and os.path.samestat(original, os.fstat(fixture.file)),
                 "post-transfer filesystem identity was not preserved")
+        require(fixture.login_identity() == f"{original.st_dev}:{original.st_ino}",
+                "incorrect Rust fixture identity")
         os.close(fixture.file)
         fixture.file = None
     print("self-test: post-transfer login pin verified by filesystem identity without command")
@@ -739,6 +751,10 @@ def main():
         self_test_escaped_writer()
         return 0
     require(not sys.argv[1:], "unexpected arguments")
+    require(sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.environ.get("CLICKY_NATIVE_CREDENTIAL_SMOKE") == "1"
+            and Path(os.environ["RUNNER_TEMP"]).is_absolute(), "requires hosted macOS smoke")
     os.umask(0o077)
     for name, directory in (("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")):
         if not os.environ.get(name):
