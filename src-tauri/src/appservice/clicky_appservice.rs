@@ -184,22 +184,31 @@ pub fn detect_active_environments(group_name: String) -> Result<Vec<String>, Str
         .get(&group_name)
         .ok_or_else(|| format!("group '{}' not found", group_name))?;
 
+    Ok(matching_environments(group, |key| {
+        system_service::read_persistent_var(key).ok().flatten()
+    }))
+}
+
+fn matching_environments(
+    group: &GroupDef,
+    mut read_var: impl FnMut(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut current_values = HashMap::new();
     let mut matches = Vec::new();
     for (env_name, env_def) in &group.environments {
-        let all_match = env_def.variables.iter().all(|(k, v)| {
-            system_service::read_persistent_var(k)
-                .ok()
-                .flatten()
-                .map(|current| current == *v)
-                .unwrap_or(false)
+        let all_match = env_def.variables.iter().all(|(key, expected)| {
+            current_values
+                .entry(key.as_str())
+                .or_insert_with(|| read_var(key))
+                .as_deref()
+                == Some(expected.as_str())
         });
         if all_match {
             matches.push(env_name.clone());
         }
     }
-
     matches.sort();
-    Ok(matches)
+    matches
 }
 
 pub fn save_environment_variables(
@@ -851,6 +860,54 @@ mod tests {
         for key in keys {
             remove_registry_env_value(key);
         }
+    }
+
+    #[test]
+    fn acceptance_detection_reads_each_key_once_per_scan() {
+        let mut group = GroupDef {
+            description: None,
+            environments: HashMap::new(),
+        };
+        for (name, key, expected) in [
+            ("z-match", "shared", "current"),
+            ("mismatch", "shared", "different"),
+            ("b-match", "shared", "current"),
+            ("missing-one", "missing", ""),
+            ("missing-two", "missing", ""),
+        ] {
+            group.environments.insert(
+                name.to_string(),
+                EnvDef {
+                    description: None,
+                    variables: HashMap::from([(key.to_string(), expected.to_string())]),
+                    hooks: None,
+                },
+            );
+        }
+        group.environments.insert(
+            "a-empty".to_string(),
+            EnvDef {
+                description: None,
+                variables: HashMap::new(),
+                hooks: None,
+            },
+        );
+
+        let mut reads = HashMap::new();
+        let first = matching_environments(&group, |key| {
+            *reads.entry(key.to_string()).or_insert(0) += 1;
+            (key == "shared").then(|| "current".to_string())
+        });
+        assert_eq!(first, ["a-empty", "b-match", "z-match"]);
+        assert_eq!(
+            reads,
+            HashMap::from([("shared".into(), 1), ("missing".into(), 1)])
+        );
+
+        let second = matching_environments(&group, |key| {
+            (key == "shared").then(|| "different".to_string())
+        });
+        assert_eq!(second, ["a-empty", "mismatch"]);
     }
 
     #[test]
