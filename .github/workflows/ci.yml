@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -46,142 +48,6 @@ jobs:
         working-directory: src-tauri
         run: cargo check --locked
 
-      - name: Probe disposable macOS keychains
-        id: keychain_probe
-        if: runner.os == 'macOS'
-        continue-on-error: true
-        shell: bash
-        env:
-          HOME: ${{ runner.temp }}/clicky-native-home
-        run: |
-          set +x
-          umask 077
-          mkdir -p "$HOME/Library/Keychains"
-          dir="$(mktemp -d "$RUNNER_TEMP/clicky-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.XXXXXXXX")"
-          cat > "$dir/helpers" <<'BASH'
-          snapshot() {
-            local phase=$1 cmd rc equal base current
-            umask 077
-            for cmd in list-keychains default-keychain; do
-              base="$dir/$cmd.base"
-              current="$dir/$cmd.current"
-              rc=0
-              security "$cmd" -d user > "$current.stdout" 2> "$current.stderr" || rc=$?
-              printf '%s\n' "$rc" > "$current.status"
-              if [[ $phase == baseline ]]; then
-                cp "$current.stdout" "$base.stdout"
-                cp "$current.stderr" "$base.stderr"
-                cp "$current.status" "$base.status"
-              fi
-              equal=false
-              if [[ $rc == 0 || ( $cmd == default-keychain && $rc == 1 ) ]] &&
-                 cmp -s "$base.status" "$current.status" &&
-                 cmp -s "$base.stdout" "$current.stdout" &&
-                 cmp -s "$base.stderr" "$current.stderr"; then
-                equal=true
-              elif [[ $phase == baseline || $phase == cleanup ]]; then
-                independent=false
-              fi
-              echo "$cell $phase $cmd exit=$rc baseline_equal=$equal"
-            done
-          }
-
-          absent() { [[ ! -e "$kc" && ! -L "$kc" ]]; }
-
-          report() {
-            local exists=true
-            if absent; then exists=false; fi
-            echo "$cell $1 exit=$2 exists=$exists"
-          }
-
-          cleanup() {
-            local rc=0
-            [[ -s "$dir/created" ]] || return 0
-            IFS= read -r kc < "$dir/created"
-            if ! absent; then
-              security delete-keychain "$kc" >/dev/null 2>&1 || rc=$?
-              report delete "$rc"
-            fi
-            rc=0
-            rm -f "$kc" 2>/dev/null || rc=$?
-            report rm "$rc"
-            if absent; then
-              : > "$dir/created"
-            else
-              independent=false
-            fi
-            snapshot cleanup
-          }
-          BASH
-          source "$dir/helpers"
-          echo "directory=$dir" >> "$GITHUB_OUTPUT"
-          trap cleanup EXIT
-
-          probe_command() {
-            status=0
-            security "$@" "$kc" >/dev/null 2>&1 || status=$?
-            report "$1" "$status"
-          }
-
-          independent=true
-          cell=matrix
-          snapshot baseline
-          keys="$HOME/Library/Keychains"
-          for cell in D-empty D-random B-empty C-empty A-empty; do
-            if [[ $independent != true ]]; then
-              echo "$cell skipped"
-              continue
-            fi
-            case "$cell" in
-              D-*) kc="$keys/login.keychain-db" ;;
-              B-*) kc="$RUNNER_TEMP/login.keychain-db" ;;
-              C-*) kc="$keys/clicky-probe-neutral.keychain-db" ;;
-              A-*) kc="$RUNNER_TEMP/clicky-probe-neutral.keychain-db" ;;
-            esac
-            phrase=""
-            if [[ $cell == D-random ]]; then phrase="$(openssl rand -hex 32)"; fi
-            if ! absent; then
-              echo "$cell skipped exists=true"
-              continue
-            fi
-            probe_command create-keychain -p "$phrase"
-            # Include partial files left by a failed create on an initially absent path.
-            if ! absent; then printf '%s\n' "$kc" > "$dir/created"; fi
-            if [[ $status != 0 || ! -f "$kc" ]]; then
-              snapshot created
-              if absent; then snapshot cleanup; else cleanup; fi
-              continue
-            fi
-            snapshot created
-            probe_command set-keychain-settings -lut 21600
-            snapshot settings-before-unlock
-            probe_command unlock-keychain -p "$phrase"
-            snapshot after-unlock
-            probe_command lock-keychain
-            snapshot locked-before-reunlock
-            probe_command unlock-keychain -p "$phrase"
-            snapshot after-reunlock
-            cleanup
-          done
-
-      - name: Remove disposable macOS keychains
-        if: always() && runner.os == 'macOS'
-        continue-on-error: true
-        shell: bash
-        env:
-          HOME: ${{ runner.temp }}/clicky-native-home
-          PROBE_DIR: ${{ steps.keychain_probe.outputs.directory }}
-        run: |
-          set +x
-          dir="$PROBE_DIR"
-          [[ -n "$dir" ]] || exit 0
-          source "$dir/helpers"
-          cell=final
-          cleanup
-          if [[ ! -s "$dir/created" ]]; then
-            rm -rf "$dir"
-          fi
-
       - name: Full serial Rust tests (Windows native credential smoke)
         if: runner.os == 'Windows'
         working-directory: src-tauri
@@ -189,14 +55,40 @@ jobs:
           CLICKY_NATIVE_CREDENTIAL_SMOKE: "1"
         run: cargo test --locked -- --test-threads=1
 
-      - name: Full serial Rust tests (isolated macOS native credential smoke)
+      - name: Serial Rust regression (macOS, native case runs separately)
         if: runner.os == 'macOS'
         working-directory: src-tauri
+        env:
+          CLICKY_NATIVE_CREDENTIAL_SMOKE: "0"
+        run: cargo test --locked -- --test-threads=1 --skip native_credential_store_write_read_update_delete
+
+      - name: Native credential smoke not verified outside PR 1
+        if: runner.os == 'macOS' && (github.event_name != 'pull_request' || github.event.number != 1)
+        shell: bash
+        run: |
+          echo '::notice::macOS native credentials were not tested. Dedicated login is restricted to PR 1.'
+          echo 'macOS native credentials **not verified** (outside PR 1).' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Native credential smoke (dedicated macOS login)
+        if: runner.os == 'macOS' && github.event_name == 'pull_request' && github.event.number == 1
+        working-directory: src-tauri
+        timeout-minutes: 10
         shell: bash
         env:
-          CLICKY_NATIVE_CREDENTIAL_SMOKE: "1"
-        run: exec python3 ../.github/scripts/macos_native_smoke.py
-
+          CLICKY_TRUSTED_PR: >-
+            ${{ runner.environment == 'github-hosted' && github.repository == 'askairo/clicky' &&
+                github.event_name == 'pull_request' && github.event.number == 1 &&
+                github.event.pull_request.head.repo.full_name == github.repository &&
+                github.head_ref == 'task-p30-20261226' && github.actor == github.repository_owner &&
+                github.triggering_actor == github.repository_owner }}
+        run: |
+          set -euo pipefail
+          [[ "$CLICKY_TRUSTED_PR" == true && "$UID" != 0 && "$EUID" != 0 ]] || {
+            echo '::error::Dedicated login requires the trusted hosted PR. Native smoke blocked.'
+            exit 1
+          }
+          python3 -IB ../.github/scripts/macos_native_smoke.py --self-test
+          exec python3 -IB ../.github/scripts/macos_native_smoke.py --hosted
 
   bundle:
     name: "Bundle (${{ matrix.os }}: ${{ matrix.bundles }})"
@@ -213,6 +105,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4

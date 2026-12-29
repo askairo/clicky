@@ -1,9 +1,13 @@
-"""Run the CI smoke with a disposable login keychain on a hosted macOS runner."""
+"""Hosted macOS only. Never run this script or the test executable as root."""
 
+from contextlib import contextmanager
 import ctypes
-import fcntl
+import itertools
+import errno
+import json
 import os
 from pathlib import Path
+import pwd
 import secrets
 import select
 import shutil
@@ -13,13 +17,19 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 
-def entry(path):
-    try:
-        return path.lstat()
-    except FileNotFoundError:
-        return None
+CASE = 'native_credential_store_write_read_update_delete'
+CLEAN = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'}
+SUDO = ['/usr/bin/sudo', '-n', '--']
+DSCL = ['/usr/bin/dscl', '.']
+DONE = 'clicky: verified native CRUD and deletion'
+EMPTY = 'clicky: safe to remove empty private HOME'
+END = 'clicky: process group ended, EOF confirmed, native passed'
+CANCEL = 0
+WRITER_STARTED = False
+NO_WRITER = 'clicky: setup refused before native writer'
 
 
 def require(condition, message):
@@ -27,757 +37,511 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def rename_exclusive(source, destination):
-    # Darwin <sys/stdio.h>: RENAME_EXCL checks the directory entry atomically,
-    # including when the destination is a dangling link.
-    rename = ctypes.CDLL(None, use_errno=True).renamex_np
-    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
-    rename.restype = ctypes.c_int
-    if rename(os.fsencode(source), os.fsencode(destination), 0x00000004) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
+def cancel(signum, _frame):
+    global CANCEL
+    CANCEL = signum
 
 
-class Supervisor:
-    def __init__(self):
-        self.status = 0
-        self.cancelled = 0
-        self.group = None
-        self.lifetime_confirmed = True
+def audit():
+    # Darwin bsm/audit.h auditinfo_addr: auid, mask[2], termid[6], asid, flags.
+    info = (ctypes.c_uint32 * 12)()
+    require(ctypes.CDLL(None).getaudit_addr(ctypes.byref(info), ctypes.sizeof(info)) == 0,
+            'audit identity unavailable')
+    return info[0], info[9]
 
-    def cancel(self, signum, _frame):
-        # Never raise through allocation, identity bookkeeping, or cleanup.
-        if not self.cancelled:
-            self.cancelled = signum
-        if not self.status:
-            self.status = 128 + signum
 
-    def failure(self, stage, exc):
-        code = 1
-        if isinstance(exc, subprocess.CalledProcessError):
-            code = exc.returncode if exc.returncode >= 0 else 128 - exc.returncode
-            # Report only the command name. Arguments may include a passphrase.
-            detail = exc.cmd[0] if isinstance(exc.cmd, list) else exc.cmd
-        else:
-            detail = str(exc)
-        print(f"{stage} failed (status {code}): {detail}", file=sys.stderr)
-        if not self.status:
-            self.status = code
+def identity(uid, runner, runner_audit, current, real, effective, groups):
+    auid, session = current
+    require(100000 <= uid < 1000000 and real == effective == auid == uid
+            and runner > 0 and uid not in (runner, runner_audit[0])
+            and session not in (0, 0xffffffff, runner_audit[1])
+            and runner_audit[1] not in (0, 0xffffffff)
+            and not {0, 80}.intersection(groups), 'unverified login identity')
 
-    def attempt(self, stage, action, *args, **kwargs):
+
+def pin(path, uid, mode):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == uid
+            and stat.S_IMODE(info.st_mode) == mode and path.resolve(strict=True) == path,
+            'unexpected private directory')
+    return f'{info.st_dev}:{info.st_ino}'
+
+
+def run(args):
+    return subprocess.run(args, env=CLEAN, cwd='/', stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, text=True, timeout=15, check=True).stdout.strip()
+
+
+def require_success(output):
+    lines = output.splitlines()
+    require(lines.count(DONE) == 1 and sum(line.startswith('test ' + CASE + ' ...') for line in lines) == 1
+            and sum(line.startswith('test result: ok. 1 passed; 0 failed; 0 ignored;') for line in lines) == 1,
+            'missing exact native test success or CRUD receipt')
+
+
+def supervised(args, timeout=90, *, log_output=False):
+    # Only the unprivileged new user can launch this writer. Require both its
+    # process group and every holder of the inherited pipe to be gone.
+    reader, writer = os.pipe()
+    with os.fdopen(reader, 'rb', buffering=0) as lifetime, tempfile.TemporaryFile() as output:
         try:
-            action(*args, **kwargs)
-        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
-            self.failure(stage, exc)
-
-    @staticmethod
-    def group_exists(group):
+            child = subprocess.Popen(args, start_new_session=True, pass_fds=(writer,),
+                                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+        finally:
+            os.close(writer)
+        deadline = time.monotonic() + timeout
         try:
-            os.killpg(group, 0)
-        except ProcessLookupError:
-            return False
-        return True
-
-    def stop_group(self, process):
-        for sig in (self.cancelled or signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(process.pid, sig)
-            except ProcessLookupError:
-                pass
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                if process.poll() is not None and not self.group_exists(process.pid):
-                    return
+            while child.poll() is None:
+                require(not CANCEL and time.monotonic() < deadline, 'native writer cancelled or timed out')
                 time.sleep(0.05)
-        raise RuntimeError("writer group termination unconfirmed")
-
-    @staticmethod
-    def parse_pipe_writers(output, inode):
-        target = f"->0x{inode:x}"
-        pid = None
-        writers = set()
-        for field in output.splitlines():
-            if field.startswith("p"):
+        finally:
+            with cleanup_evidence('native process group recovery'):
                 try:
-                    pid = int(field[1:])
-                except ValueError:
-                    pid = None
-            elif field.startswith("n") and pid is not None and field[1:] == target:
-                writers.add(pid)
-        return writers
-
-    @staticmethod
-    def pipe_writers(inode):
-        try:
-            result = subprocess.run(
-                ["/usr/sbin/lsof", "-nP", "-F", "pfn"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("pipe writer scan timed out") from exc
-        require(result.returncode == 0, "pipe writer scan failed")
-        return Supervisor.parse_pipe_writers(result.stdout, inode)
-
-    def confirm_pipe_eof(self, lifetime):
-        readable, _, _ = select.select([lifetime], [], [], 0)
-        require(readable and lifetime.read(1) == b"", "pipe writer termination unconfirmed")
-
-    def reap_pipe_writers(self, lifetime):
-        inode = os.fstat(lifetime.fileno()).st_ino
-        deadline = time.monotonic() + 4
-        term_sent = set()
-        kill_sent = set()
-        while time.monotonic() < deadline:
-            readable, _, _ = select.select([lifetime], [], [], 0)
-            if readable:
-                require(lifetime.read(1) == b"", "unexpected lifetime pipe data")
-                return
-            writers = self.pipe_writers(inode) - {os.getpid()}
-            for pid in writers:
-                signum = signal.SIGKILL if pid in term_sent else signal.SIGTERM
-                try:
-                    os.kill(pid, signum)
+                    os.killpg(child.pid, 0)
                 except ProcessLookupError:
                     pass
-                if signum == signal.SIGTERM:
-                    term_sent.add(pid)
                 else:
-                    kill_sent.add(pid)
-            time.sleep(0.1)
-        self.confirm_pipe_eof(lifetime)
-
-    def command(self, args, *, operation=None, recovery=False, output=None):
-        require(self.group is None, "previous writer group still active")
-        require(recovery or not self.status, "setup or smoke stopped")
-        security = args[0] == "security"
-        require(not security or operation in {
-            "create neutral keychain", "seed marker", "set neutral keychain settings",
-            "unlock neutral keychain", "verify marker", "set login keychain settings",
-            "unlock login keychain", "delete neutral keychain",
-        }, "security operation label missing or invalid")
-        quiet = security
-        if quiet and output is None:
-            output = subprocess.DEVNULL
-        reader, writer = os.pipe()
-        self.lifetime_confirmed = False
-        started = time.monotonic()
-        result_status = 1
-        group_terminated = False
-        pipe_eof = False
-        try:
-            with os.fdopen(reader, "rb", buffering=0) as lifetime:
-                process = None
-                try:
-                    try:
-                        process = subprocess.Popen(
-                            args, start_new_session=True, pass_fds=(writer,), stdin=subprocess.DEVNULL,
-                            stdout=output, stderr=subprocess.DEVNULL if quiet else None,
-                        )
-                        self.group = process.pid
-                    finally:
-                        os.close(writer)
-                    self.wait_for_group(process, args, recovery, operation)
-                    self.reap_pipe_writers(lifetime)
-                    result_status = process.returncode
-                    return result_status
-                finally:
-                    if process is None:
-                        self.confirm_pipe_eof(lifetime)
-                        pipe_eof = True
-                        self.lifetime_confirmed = True
-                    else:
-                        if process.poll() is None or self.group_exists(process.pid):
-                            self.stop_group(process)
-                        group_terminated = process.poll() is not None and not self.group_exists(process.pid)
-                        require(group_terminated, "writer group termination unconfirmed")
-                        if not self.lifetime_confirmed:
-                            self.reap_pipe_writers(lifetime)
-                        self.confirm_pipe_eof(lifetime)
-                        pipe_eof = True
-                        self.lifetime_confirmed = True
-                        self.group = None
-                        if process.returncode is not None:
-                            result_status = process.returncode
-        finally:
-            if security:
-                elapsed = time.monotonic() - started
-                print(
-                    f"security operation={operation} elapsed_seconds={elapsed:.3f} "
-                    f"status={result_status} process_group_terminated={str(group_terminated).lower()} "
-                    f"pipe_eof={str(pipe_eof).lower()}", file=sys.stderr,
-                )
-
-    def wait_for_group(self, process, args, recovery, operation=None):
-        stage = operation if args[0] == "security" else args[0]
-        # Recovery reads and unregister have a bounded chance to finish even
-        # when cancellation is pending. Ordinary writers stop on cancellation.
-        deadline = None
-        if args[0] == "security":
-            deadline = time.monotonic() + (10 if recovery else 30)
-        try:
-            while process.poll() is None:
-                if self.cancelled and not recovery:
-                    break
-                if deadline is not None and time.monotonic() >= deadline:
-                    self.failure(stage, RuntimeError("command timed out"))
-                    break
-                time.sleep(0.05)
-            if process.returncode:
-                self.failure(stage, subprocess.CalledProcessError(process.returncode, args))
-        finally:
-            if process.poll() is None or self.group_exists(process.pid):
-                self.failure(stage, RuntimeError("stopping remaining writer processes"))
-                self.stop_group(process)
+                    for sig in (signal.SIGTERM, signal.SIGKILL):
+                        # Reap before probing again. Darwin can return EPERM for
+                        # a group containing only an unreaped zombie.
+                        child.poll()
+                        try:
+                            os.killpg(child.pid, sig)
+                        except ProcessLookupError:
+                            break
+                        try:
+                            child.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            continue
+                    child.wait(timeout=3)
+                    raise RuntimeError('unexpected live native process group; cleanup withheld')
+        require(select.select([lifetime], [], [], 3)[0] and lifetime.read(1) == b'',
+                'native writer EOF not confirmed')
+        output.seek(0)
+        text = output.read(65537).decode('utf-8', errors='replace')
+        require(len(text) < 65537, 'excessive test output')
+        if log_output:
+            for line in text.splitlines():
+                if line.startswith(('native credential ', 'test result:', 'test ', 'fixture ')):
+                    print('native |', line, flush=True)
+        return child.returncode, text
 
 
-class Fixture:
-    def __init__(self, home, supervisor):
-        self.home = home
-        self.library = home / "Library"
-        self.keys = self.library / "Keychains"
-        self.neutral = self.keys / "clicky-probe-neutral.keychain-db"
-        self.login = self.keys / "login.keychain-db"
-        self.directories = {}
-        self.file = None
-        self.lock = None
-        self.supervisor = supervisor
-        self.locked = False
-
-    def check_directories(self):
-        for path, identity in self.directories.items():
-            current = entry(path)
-            require(current and stat.S_ISDIR(current.st_mode) and current.st_uid == os.getuid()
-                    and current.st_mode & 0o077 == 0 and os.path.samestat(identity, current),
-                    "fixture directory changed")
-
-    def owned(self, path):
-        self.check_directories()
-        current = entry(path)
-        return current and self.file is not None and os.path.samestat(current, os.fstat(self.file))
-
-    def pin(self, path, *, verify_marker=False):
-        self.check_directories()
-        observed = entry(path)
-        require(observed and stat.S_ISREG(observed.st_mode) and observed.st_nlink == 1
-                and observed.st_uid == os.getuid(), "unexpected database entry")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            require(os.path.samestat(observed, os.fstat(fd)), "database changed while opening")
-            if verify_marker:
-                # A random item in the logical database survives Apple's atomic
-                # commits. Ask about only this path; never print its value.
-                with tempfile.TemporaryFile(dir=os.environ["RUNNER_TEMP"]) as result:
-                    rc = self.supervisor.command(
-                        ["security", "find-generic-password", *self.marker, "-w", path],
-                        operation="verify marker", recovery=True, output=result,
-                    )
-                    result.seek(0)
-                    expected = self.value.encode() + b"\n"
-                    require(rc == 0 and result.read(len(expected) + 1) == expected,
-                            "fixture marker could not be verified")
-            self.check_directories()
-            current = entry(path)
-            require(current and current.st_nlink == 1 and os.path.samestat(current, observed),
-                    "database changed during verification")
-            if self.file is not None:
-                os.close(self.file)
-            self.file = fd
-            fd = None
-        finally:
-            if fd is not None:
-                os.close(fd)
-
-    def write(self, path, args, *, seed=False, operation=None):
-        # Only the supervised command and its in-group descendants may write
-        # in this private per-job HOME. Check both names at the boundaries.
-        other = self.login if path == self.neutral else self.neutral
-        require(self.owned(path) and entry(other) is None, "unexpected pre-command database")
-        rc = self.supervisor.command(args, operation=operation)
-        self.check_directories()
-        require(entry(other) is None, "other database name appeared during command")
-        if not self.owned(path):
-            require(os.fstat(self.file).st_nlink == 0, "previous database still linked")
-            self.pin(path, verify_marker=True)
-        elif seed and rc == 0:
-            self.pin(path, verify_marker=True)
-
-    def transfer(self, source, destination):
-        require(self.owned(source), "source identity mismatch")
-        rename_exclusive(source, destination)
-        require(entry(source) is None and self.owned(destination), "transfer not confirmed")
-
-    def login_identity(self):
-        require(self.owned(self.login) and entry(self.neutral) is None, "login pin mismatch")
-        pinned = os.fstat(self.file)
-        require(pinned.st_nlink == 1, "unexpected login link count")
-        return f"{pinned.st_dev}:{pinned.st_ino}"
-
-    def run(self):
-        self.directories[self.home] = self.home.lstat()
-        self.lock = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        require(os.path.samestat(os.fstat(self.lock), self.directories[self.home]), "private HOME changed")
-        self.locked = True
-        for path in (self.library, self.keys):
-            self.check_directories()
-            path.mkdir()
-            self.directories[path] = path.lstat()
-        self.check_directories()
-        require(entry(self.neutral) is None and entry(self.login) is None, "keychain path occupied")
-
-        self.supervisor.command(["security", "create-keychain", "-p", "", self.neutral],
-                                operation="create neutral keychain")
-        if entry(self.neutral) is not None:
-            self.pin(self.neutral)
-        if self.supervisor.status:
-            return
-
-        self.marker = ["-s", "clicky-ci-fixture", "-a", secrets.token_hex(24)]
-        self.value = secrets.token_hex(32)
-        self.write(self.neutral, ["security", "add-generic-password", *self.marker,
-                                  "-w", self.value, self.neutral], seed=True, operation="seed marker")
-        for args in (["set-keychain-settings", "-lut", "21600"], ["unlock-keychain", "-p", ""]):
-            if self.supervisor.status:
-                return
-            self.write(self.neutral, ["security", *args, self.neutral], operation=(
-                "set neutral keychain settings" if args[0] == "set-keychain-settings"
-                else "unlock neutral keychain"))
-        if self.supervisor.status:
-            return
-        self.transfer(self.neutral, self.login)
-        # The marker was verified on this pinned database before the exclusive
-        # rename. Confirm the exact login path still names that same file; the
-        # native test performs the first post-transfer keychain operation.
-        self.pin(self.login)
-        os.environ["CLICKY_LOGIN_IDENTITY"] = self.login_identity()
-        try:
-            self.write(self.login, ["cargo", "test", "--locked", "--", "--test-threads=1"])
-        finally:
-            os.environ.pop("CLICKY_LOGIN_IDENTITY", None)
-
-    def verify_home_removed(self):
-        require(entry(self.home) is None, "private HOME still present")
-        print("cleanup evidence: private HOME absent")
-
-    def cleanup(self):
-        require(self.locked, "cleanup withheld without exclusive HOME lock")
-        require(self.supervisor.group is None, "cleanup withheld while writer termination is unconfirmed")
-        require(self.supervisor.lifetime_confirmed, "cleanup withheld without pipe EOF confirmation")
-        if self.keys not in self.directories:
-            # Setup stopped before Keychains was claimed. Remove only the
-            # recorded empty directories, checking each pinned identity first.
-            for path in reversed(self.directories):
-                expected = self.directories[path]
-                current = entry(path)
-                if not (current and stat.S_ISDIR(current.st_mode)
-                        and current.st_uid == os.getuid() and current.st_mode & 0o077 == 0
-                        and os.path.samestat(expected, current)):
-                    self.supervisor.failure("remove empty directory",
-                                            RuntimeError("fixture directory changed"))
-                    return
-                try:
+def inside():
+    global WRITER_STARTED
+    require(sys.platform == 'darwin' and os.environ.get('CLICKY_TRUSTED_PR') == 'true'
+            and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+            and os.environ.get('GITHUB_ACTIONS') == 'true' and not CANCEL, 'untrusted login')
+    uid, runner, auid, session = map(int, sys.argv[2:6])
+    name, home_id, executable = sys.argv[6:]
+    home = Path(os.environ['HOME'])
+    require(home.parent.parent == Path('/private/tmp') and home.parent.name.startswith('clicky-session.')
+            and home.name == 'clicky-native-home.' + name and Path(executable).parent == home.parent
+            and Path(executable).name.startswith('native_credential_smoke-'), 'invalid staging paths')
+    current = audit()
+    print(f'login ruid={os.getuid()} euid={os.geteuid()} audit={current} runner={runner} runner_audit={(auid, session)}', flush=True)
+    identity(uid, runner, (auid, session), current, os.getuid(), os.geteuid(),
+             {*os.getgroups(), os.getgid(), os.getegid()})
+    account = pwd.getpwuid(uid)
+    require(os.isatty(0) and account.pw_name == name and account.pw_gid == 20
+            and account.pw_dir == str(home) and Path.cwd() == home
+            and run(['/usr/bin/dsmemberutil', 'checkmembership', '-U', name, '-G', 'admin'])
+            == 'user is not a member of the group', 'login account, terminal or membership mismatch')
+    require(pin(home, uid, 0o700) == home_id and not any(home.iterdir()), 'reused HOME')
+    print('login: private HOME empty, nonadmin=true', flush=True)
+    os.umask(0o077)
+    library = home / 'Library'
+    keys = library / 'Keychains'
+    tmp = home / 'tmp'
+    dirs = {}
+    safe = True
+    try:
+        for path in (tmp, library, keys):
+            path.mkdir(mode=0o700)
+            dirs[path] = pin(path, uid, 0o700)
+        os.environ.clear()
+        os.environ.update(CLEAN, HOME=str(home), TMPDIR=str(tmp), RUNNER_TEMP=str(home.parent),
+                          GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT='github-hosted',
+                          CLICKY_NATIVE_CREDENTIAL_SMOKE='1', CLICKY_TEST_UID=str(uid),
+                          CLICKY_RUNNER_UID=str(runner), CLICKY_AUDIT_SESSION=str(current[1]),
+                          CLICKY_RUNNER_SESSION=str(session), CLICKY_HOME_PIN=home_id,
+                          CLICKY_LIBRARY_PIN=dirs[library], CLICKY_KEYS_PIN=dirs[keys])
+        require(not CANCEL, 'cancelled before native test')
+        safe = False
+        WRITER_STARTED = True
+        code, text = supervised([executable, '--exact', CASE, '--nocapture', '--test-threads=1', '--color', 'never'],
+                                log_output=True)
+        safe = True
+        require(code == 0 and not CANCEL, 'native test failed')
+        require_success(text)
+    finally:
+        with cleanup_evidence('private directory cleanup'):
+            if safe:
+                require(pin(home, uid, 0o700) == home_id, 'HOME changed')
+                for path, expected in reversed(list(dirs.items())):
+                    require(pin(path, uid, 0o700) == expected, 'fixture directory changed')
                     path.rmdir()
-                except OSError as exc:
-                    self.supervisor.failure("remove empty directory", exc)
-                    return
-                if entry(path) is not None:
-                    self.supervisor.failure("remove empty directory",
-                                            RuntimeError("directory still present after removal"))
-                    return
-            print("cleanup evidence: partial-setup private HOME removed")
+                require(not any(home.iterdir()), 'unexpected HOME contents')
+                if WRITER_STARTED:
+                    print(EMPTY, flush=True)
+    print(END, flush=True)
+
+
+@contextmanager
+def cleanup_evidence(stage):
+    # A failed recovery must not mask the reason we entered the finally block.
+    original = sys.exc_info()[1]
+    try:
+        yield
+    except Exception as exc:
+        print(f'{stage} failed: {exc}', file=sys.stderr, flush=True)
+        if original is None:
+            raise
+
+
+class Terminal:
+    def __init__(self, pid, master):
+        self.pid = pid
+        self.master = master
+        self.status = None
+        self.eof = False
+        self.data = bytearray()
+
+    def poll(self, discard=False):
+        if self.status is None:
+            child, result = os.waitpid(self.pid, os.WNOHANG)
+            if child == self.pid:
+                self.status = result
+        if self.eof:
+            if self.status is None:
+                time.sleep(0.05)
             return
-
-        self.check_directories()
-        if self.file is not None:
-            if self.owned(self.login):
-                self.supervisor.attempt("restore creation name", self.transfer, self.login, self.neutral)
-            if self.owned(self.neutral):
-                self.supervisor.attempt("unregister keychain", self.supervisor.command,
-                                        ["security", "delete-keychain", self.neutral],
-                                        operation="delete neutral keychain", recovery=True)
-                require(self.supervisor.group is None, "unregister group termination unconfirmed")
-                require(self.supervisor.lifetime_confirmed,
-                        "unregister pipe EOF confirmation missing; cleanup withheld")
-            else:
-                self.supervisor.failure("unregister keychain", RuntimeError("creation name does not hold owned file"))
-
-            # A failed or ineffective delete must fail the job. Still remove verified owned bytes.
-            for path in (self.neutral, self.login):
-                if self.owned(path):
-                    self.supervisor.failure("verify keychain removal", RuntimeError("owned file still present"))
-                    self.supervisor.attempt("unlink owned file", path.unlink)
-
-        self.check_directories()
-        require(entry(self.neutral) is None and entry(self.login) is None, "keychain path still occupied")
-        if self.file is not None:
-            require(os.fstat(self.file).st_nlink == 0, "owned file still linked elsewhere")
-        shutil.rmtree(self.home)
-        require(entry(self.home) is None, "private HOME still present after removal")
-        print("cleanup evidence: owned keychain paths absent; private HOME removed")
-
-
-def self_test_partial_setup_cleanup():
-    with tempfile.TemporaryDirectory(prefix="clicky-partial-setup-") as root:
-        home = Path(root) / "private-home"
-        library = home / "Library"
-        library.mkdir(parents=True, mode=0o700)
-        home.chmod(0o700)
-        library.chmod(0o700)
-        supervisor = Supervisor()
-        fixture = Fixture(home, supervisor)
-        fixture.directories = {path: path.lstat() for path in (home, library)}
-        fixture.locked = True
-        fixture.cleanup()
-        fixture.verify_home_removed()
-        require(entry(home) is None and supervisor.status == 0,
-                "partial-setup cleanup did not remove owned HOME")
-
-    with tempfile.TemporaryDirectory(prefix="clicky-partial-foreign-") as root:
-        home = Path(root) / "private-home"
-        library = home / "Library"
-        library.mkdir(parents=True, mode=0o700)
-        home.chmod(0o700)
-        library.chmod(0o700)
-        foreign = library / "foreign-entry"
-        foreign.write_text("preserve")
-        supervisor = Supervisor()
-        fixture = Fixture(home, supervisor)
-        fixture.directories = {path: path.lstat() for path in (home, library)}
-        fixture.locked = True
-        fixture.cleanup()
-        require(home.is_dir() and foreign.read_text() == "preserve" and supervisor.status != 0,
-                "partial-setup cleanup changed foreign contents or hid failure")
-
-    with tempfile.TemporaryDirectory(prefix="clicky-partial-replaced-") as root:
-        home = Path(root) / "private-home"
-        library = home / "Library"
-        library.mkdir(parents=True, mode=0o700)
-        home.chmod(0o700)
-        library.chmod(0o700)
-        supervisor = Supervisor()
-        fixture = Fixture(home, supervisor)
-        fixture.directories = {path: path.lstat() for path in (home, library)}
-        fixture.locked = True
-        library.rmdir()
-        library.mkdir(mode=0o700)
-        replacement = library / "foreign-entry"
-        replacement.write_text("preserve")
-        fixture.cleanup()
-        require(home.is_dir() and replacement.read_text() == "preserve" and supervisor.status != 0,
-                "partial-setup cleanup removed an unowned replacement or hid failure")
-    print("self-test: partial-setup HOME removal and foreign-path preservation confirmed")
-
-
-def self_test_cleanup_evidence():
-    with tempfile.TemporaryDirectory(prefix="clicky-cleanup-test-") as root:
-        home = Path(root) / "private-home"
-        keys = home / "Library" / "Keychains"
-        keys.mkdir(parents=True, mode=0o700)
-        for directory in (home, home / "Library", keys):
-            directory.chmod(0o700)
-        neutral = keys / "clicky-probe-neutral.keychain-db"
-        neutral.write_bytes(b"synthetic keychain")
-        supervisor = Supervisor()
-        fixture = Fixture(home, supervisor)
-        fixture.directories = {path: path.lstat() for path in (home, home / "Library", keys)}
-        fixture.file = os.open(neutral, os.O_RDONLY | os.O_NOFOLLOW)
-        fixture.locked = True
-
-        def delete_synthetic_keychain(*_args, **_kwargs):
-            neutral.unlink()
-            return 0
-
-        supervisor.command = delete_synthetic_keychain
-        fixture.cleanup()
-        fixture.verify_home_removed()
-        require(entry(home) is None and supervisor.status == 0,
-                "synthetic successful cleanup did not attest HOME removal")
-        os.close(fixture.file)
-
-    for failure_kind in ("group", "eof"):
-        with tempfile.TemporaryDirectory(prefix="clicky-cleanup-guard-") as root:
-            home = Path(root) / "private-home"
-            keys = home / "Library" / "Keychains"
-            keys.mkdir(parents=True, mode=0o700)
-            for directory in (home, home / "Library", keys):
-                directory.chmod(0o700)
-            neutral = keys / "clicky-probe-neutral.keychain-db"
-            neutral.write_bytes(b"synthetic keychain")
-            supervisor = Supervisor()
-            fixture = Fixture(home, supervisor)
-            fixture.directories = {path: path.lstat() for path in (home, home / "Library", keys)}
-            fixture.file = os.open(neutral, os.O_RDONLY | os.O_NOFOLLOW)
-            fixture.locked = True
-            if failure_kind == "group":
-                supervisor.group = 912346
-            else:
-                supervisor.lifetime_confirmed = False
+        if select.select([self.master], [], [], 0.05)[0]:
             try:
-                fixture.cleanup()
-            except RuntimeError:
+                chunk = os.read(self.master, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                chunk = b''
+            self.eof = not chunk
+            if not discard:
+                self.data.extend(chunk)
+                require(len(self.data) < 131072, 'excessive login output')
+
+    def complete(self):
+        return self.status is not None and self.eof
+
+    def send(self, sig):
+        # Reconfirm parentage immediately before each signal. ECHILD is not
+        # evidence that this PID is still ours, even during cancellation.
+        child, status = os.waitpid(self.pid, os.WNOHANG)
+        if child == self.pid:
+            self.status = status
+            return
+        require(child == 0, 'login child identity unknown')
+        os.kill(self.pid, sig)
+
+    def stop(self):
+        # Only signal our own unreaped direct child. Never enumerate users or
+        # assume the process group of a privileged wrapper is the test group.
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if self.complete():
+                break
+            if self.status is None:
+                with cleanup_evidence('login signal ' + sig.name):
+                    self.send(sig)
+            until = time.monotonic() + 2
+            while not self.complete() and time.monotonic() < until:
+                try:
+                    self.poll(discard=True)
+                except OSError as exc:
+                    print(f'login recovery poll failed: {exc}', file=sys.stderr)
+                    time.sleep(0.1)
+        require(self.complete(), 'login termination or terminal EOF unconfirmed')
+
+    def collect(self, timeout=150):
+        deadline = time.monotonic() + timeout
+        try:
+            while not self.complete():
+                require(not CANCEL, 'login cancelled')
+                require(time.monotonic() < deadline, 'login timed out')
+                self.poll()
+            require(not CANCEL, 'login cancelled')
+            lines = self.data.decode('utf8', errors='replace').splitlines()
+            for line in lines:
+                print('login |', line)
+            return self.status, lines
+        except BaseException:
+            with cleanup_evidence('bounded login recovery'):
+                self.stop()
+            print('native writer receipt unavailable; VM disposal required', file=sys.stderr)
+            raise
+        finally:
+            print(f'login waitpid={self.status} terminal_eof={self.eof}', flush=True)
+            with cleanup_evidence('close terminal'):
+                os.close(self.master)
+
+
+def login(args):
+    # forkpty gives login a controlling terminal with no network listener.
+    pid, master = os.forkpty()
+    if pid == 0:
+        try:
+            os.chdir('/')
+            os.execve(args[0], args, CLEAN)
+        finally:
+            os._exit(127)
+    return Terminal(pid, master).collect()
+
+
+def receipts(status, lines):
+    # Only after waitpid AND terminal EOF. Non-protocol diagnostic lines are
+    # allowed, but every protocol marker must match the exact exit path.
+    markers = [line for line in lines if line in (EMPTY, END, NO_WRITER)]
+    success = status == 0 and markers == [EMPTY, END]
+    refused = status is not None and status != 0 and markers in ([EMPTY], [NO_WRITER])
+    return success or refused, success
+
+
+def artifact(records):
+    paths = [Path(r['executable']) for r in records if r.get('reason') == 'compiler-artifact'
+             and r['target']['name'] == 'native_credential_smoke' and r['target']['kind'] == ['test']
+             and r['profile']['test'] and r.get('executable')]
+    require(len(paths) == 1 and paths[0].name.startswith('native_credential_smoke-'),
+            'missing or ambiguous native test executable')
+    return paths[0]
+
+
+def account_matches(record, guid):
+    return run(DSCL + ['-read', record, 'GeneratedUID']) == 'GeneratedUID: ' + guid
+
+
+def hosted():
+    runner = os.getuid()
+    require(sys.platform == 'darwin' and runner == os.geteuid() != 0 and not CANCEL
+            and all(os.environ.get(k) == v for k, v in {
+                'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted',
+                'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/1/merge',
+                'GITHUB_HEAD_REF': 'task-p30-20261226', 'CLICKY_TRUSTED_PR': 'true',
+            }.items()) and os.environ.get('GITHUB_REPOSITORY', '').lower() == 'askairo/clicky',
+            'requires trusted hosted macOS PR')
+    runner_audit = audit()
+    require(runner_audit[1] not in (0, 0xffffffff), 'missing runner audit session')
+    build = subprocess.run(['cargo', 'test', '--locked', '--no-run', '--test', 'native_credential_smoke',
+                            '--message-format=json'], check=True, stdout=subprocess.PIPE, text=True,
+                           timeout=300, env={**os.environ, 'CLICKY_NATIVE_CREDENTIAL_SMOKE': '0'})
+    source = artifact(map(json.loads, build.stdout.splitlines()))
+    require(stat.S_ISREG(source.lstat().st_mode) and source.stat().st_uid == runner,
+            'unexpected test artifact')
+    name = 'clicky' + secrets.token_hex(8)
+    uid = 100000 + secrets.randbelow(900000)
+    guid = str(uuid.uuid4()).upper()
+    record = '/Users/' + name
+    users = run(DSCL + ['-list', '/Users', 'UniqueID']).splitlines()
+    require(users and all(name not in line.split() and str(uid) not in line.split() for line in users)
+            and uid not in (runner, runner_audit[0]), 'account collision')
+    for lookup, key in ((pwd.getpwuid, uid), (pwd.getpwnam, name)):
+        try:
+            lookup(key)
+        except KeyError:
+            continue
+        raise RuntimeError('existing account')
+    stage = Path(tempfile.mkdtemp(prefix='clicky-session.', dir='/private/tmp'))
+    home = stage / ('clicky-native-home.' + name)
+    script, binary = stage / 'session.py', stage / source.name
+    created = False
+    home_owner = runner
+    safe = True
+    stage_mode = 0o700
+    stage_id = pin(stage, runner, stage_mode)
+    home_id = None
+    try:
+        for src, dst, mode in ((Path(__file__), script, 0o444), (source, binary, 0o555)):
+            shutil.copyfile(src, dst)
+            dst.chmod(mode)
+        stage.chmod(0o711)
+        stage_mode = 0o711
+        require(pin(stage, runner, stage_mode) == stage_id, 'staging directory replaced')
+        home.mkdir(mode=0o700)
+        home_id = pin(home, runner, 0o700)
+        require(not CANCEL, 'cancelled before account setup')
+        run(SUDO + DSCL + ['-create', record, 'GeneratedUID', guid])
+        created = True
+        for key, value in [('UniqueID', str(uid)), ('PrimaryGroupID', '20'),
+                           ('NFSHomeDirectory', str(home)), ('UserShell', '/bin/sh'), ('Password', '*')]:
+            require(not CANCEL and account_matches(record, guid), 'account setup interrupted')
+            run(SUDO + DSCL + ['-create', record, key, value])
+        account = pwd.getpwnam(name)
+        require(account.pw_uid == uid and account.pw_gid == 20 and account.pw_dir == str(home)
+                and pwd.getpwuid(uid).pw_name == name and pin(home, runner, 0o700) == home_id,
+                'unverified account setup')
+        run(SUDO + ['/usr/sbin/chown', '-h', f'{uid}:20', str(home)])
+        home_owner = uid
+        require(not CANCEL and pin(home, uid, 0o700) == home_id, 'unexpected HOME ownership')
+        args = SUDO + ['/usr/bin/login', '-fq', name, '/usr/bin/env', '-i',
+                       'HOME=' + str(home), 'PATH=' + CLEAN['PATH'], 'LC_ALL=C',
+                       'GITHUB_ACTIONS=true', 'RUNNER_ENVIRONMENT=github-hosted', 'CLICKY_TRUSTED_PR=true',
+                       '/bin/sh', '-c', 'test "$(/usr/bin/id -ru)" = "$1" && '
+                       'test "$(/usr/bin/id -u)" = "$1" && exec /usr/bin/python3 -IB "$2" --inside "$1" "$3" "$4" "$5" "$6" "$7" "$8"',
+                       'guard', str(uid), str(script), str(runner), *map(str, runner_audit),
+                       name, home_id, str(binary)]
+        safe = False
+        status, lines = login(args)
+        safe, success = receipts(status, lines)
+        print(f'writer receipt permits removal={safe} native_success={success}', flush=True)
+        require(success, 'login failed or incomplete native receipt')
+    finally:
+        with cleanup_evidence('account and HOME cleanup'):
+            require(safe, 'unconfirmed login or writer cleanup; withholding removal for VM disposal')
+            require(pin(stage, runner, stage_mode) == stage_id, 'staging identity changed')
+            if created:
+                require(account_matches(record, guid), 'refusing to delete foreign account')
+                require(pin(home, home_owner, 0o700) == home_id, 'refusing to remove changed HOME')
+                if home_owner == uid:
+                    require(pwd.getpwuid(uid).pw_name == name and pwd.getpwnam(name).pw_dir == str(home),
+                            'account or HOME mapping changed')
+                    run(SUDO + ['/bin/rmdir', str(home)])
+                run(SUDO + DSCL + ['-delete', record])
+                require(name not in run(DSCL + ['-list', '/Users']).splitlines(), 'account still present')
+            if home.exists():
+                require(pin(home, runner, 0o700) == home_id, 'unexpected HOME')
+                home.rmdir()
+            for path in (script, binary):
+                path.unlink(missing_ok=True)
+            stage.rmdir()
+            print('cleanup: temporary account, private HOME and staged files absent')
+    require(not CANCEL, 'runner cancelled')
+
+
+def terminal_self_test():
+    # No forkpty, sudo, login or real signals. Simulate a wrapper which ignores
+    # TERM, a missing EOF, and a reaped child whose PID must never be reused.
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+
+    class FakeTerminal(Terminal):
+        def __init__(self, mode):
+            super().__init__(None, os.open(os.devnull, os.O_RDONLY))
+            self.mode = mode
+            self.sent = []
+
+        def send(self, sig):
+            self.sent.append(sig)
+            if self.mode == 'denied':
+                raise PermissionError('synthetic denial')
+
+        def poll(self, discard=False):
+            if self.mode == 'normal':
+                self.data.extend((EMPTY + '\n' + END + '\n').encode())
+                self.status, self.eof = 0, True
+            elif self.mode == 'missing EOF':
+                self.status = 256
+            elif not discard:
+                raise RuntimeError('excessive login output')
+            elif signal.SIGKILL in self.sent and self.mode != 'denied':
+                self.status, self.eof = 9, True
+
+    with patch.object(os, 'kill') as kill:
+        wrapper = Terminal(12345, None)
+        with patch.object(os, 'waitpid', side_effect=ChildProcessError()):
+            try:
+                wrapper.send(signal.SIGTERM)
+            except ChildProcessError:
                 pass
             else:
-                raise RuntimeError(f"cleanup passed with unconfirmed {failure_kind}")
-            require(home.is_dir() and fixture.owned(neutral)
-                    and neutral.read_bytes() == b"synthetic keychain",
-                    f"cleanup removed protected paths with unconfirmed {failure_kind}")
-            os.close(fixture.file)
-    print("self-test: positive cleanup/HOME evidence and group/EOF cleanup withholding confirmed")
+                raise AssertionError('lost login identity accepted')
+        with patch.object(os, 'waitpid', return_value=(12345, 256)):
+            wrapper.send(signal.SIGKILL)
+        require(wrapper.status == 256 and not wrapper.complete(), 'exit mistaken for terminal EOF')
+        kill.assert_not_called()
 
-
-def self_test_post_transfer_filesystem_pin():
-    with tempfile.TemporaryDirectory(prefix="clicky-post-transfer-pin-") as root:
-        home = Path(root) / "private-home"
-        library = home / "Library"
-        keys = library / "Keychains"
-        keys.mkdir(parents=True, mode=0o700)
-        for path in (home, library, keys):
-            path.chmod(0o700)
-        supervisor = Supervisor()
-
-        def reject_command(*_args, **_kwargs):
-            raise AssertionError("post-transfer filesystem pin issued a command")
-
-        supervisor.command = reject_command
-        fixture = Fixture(home, supervisor)
-        fixture.directories = {path: path.lstat() for path in (home, library, keys)}
-        fixture.neutral.write_bytes(b"synthetic database identity fixture")
-        fixture.pin(fixture.neutral)
-        original = os.fstat(fixture.file)
-        fixture.transfer(fixture.neutral, fixture.login)
-        fixture.pin(fixture.login)
-        require(fixture.owned(fixture.login) and entry(fixture.neutral) is None
-                and os.path.samestat(original, os.fstat(fixture.file)),
-                "post-transfer filesystem identity was not preserved")
-        require(fixture.login_identity() == f"{original.st_dev}:{original.st_ino}",
-                "incorrect Rust fixture identity")
-        os.close(fixture.file)
-        fixture.file = None
-    print("self-test: post-transfer login pin verified by filesystem identity without command")
-
-
-def self_test_observability():
-    class FakeProcess:
-        pid = 912345
-        returncode = 0
-
-        def poll(self):
-            return self.returncode
-
-    supervisor = Supervisor()
-    supervisor.wait_for_group = lambda process, _args, _recovery, _operation: None
-    supervisor.reap_pipe_writers = lambda lifetime: None
-    supervisor.confirm_pipe_eof = lambda lifetime: None
-    supervisor.group_exists = lambda _pid: False
-    real_popen = subprocess.Popen
-    captured = []
-
-    def fake_popen(*_args, **_kwargs):
-        return FakeProcess()
-
-    try:
-        subprocess.Popen = fake_popen
-        real_stderr = sys.stderr
-        sys.stderr = tempfile.TemporaryFile(mode="w+t")
-        try:
-            rc = supervisor.command(
-                ["security", "synthetic-operation", "secret-argument"],
-                operation="verify marker", recovery=True,
-            )
-            sys.stderr.seek(0)
-            captured.append(sys.stderr.read())
-        finally:
-            sys.stderr.close()
-            sys.stderr = real_stderr
-    finally:
-        subprocess.Popen = real_popen
-    require(rc == 0 and supervisor.lifetime_confirmed,
-            "synthetic security command did not complete its lifetime gates")
-    record = captured[0]
-    require("operation=verify marker" in record and "elapsed_seconds=" in record
-            and "status=0" in record and "process_group_terminated=true" in record
-            and "pipe_eof=true" in record,
-            "security observability record omitted operation or lifecycle evidence")
-    require("secret-argument" not in record and "synthetic-operation" not in record,
-            "security observability record exposed command arguments")
-
-    timeout_supervisor = Supervisor()
-    stuck = FakeProcess()
-    stuck.returncode = None
-    clock = [0.0]
-    real_monotonic, real_sleep = time.monotonic, time.sleep
-    failures = []
-    timeout_supervisor.failure = lambda stage, exc: failures.append((stage, str(exc)))
-    timeout_supervisor.group_exists = lambda _pid: False
-    timeout_supervisor.stop_group = lambda process: setattr(process, "returncode", -signal.SIGKILL)
-    try:
-        time.monotonic = lambda: clock[0]
-        time.sleep = lambda _seconds: clock.__setitem__(0, clock[0] + 31)
-        timeout_supervisor.wait_for_group(stuck, ["security", "ignored"], False, "unlock login keychain")
-    finally:
-        time.monotonic, time.sleep = real_monotonic, real_sleep
-    require(any(stage == "unlock login keychain" and detail == "command timed out"
-                for stage, detail in failures),
-            "synthetic security timeout was not attributed to its operation")
-    print("self-test: security operation label, timeout attribution, group termination, and pipe EOF confirmed")
-
-
-def self_test_escaped_writer():
-    inode = 7965418187710294715
-    require(Supervisor.parse_pipe_writers(
-        "p4242\nn->0x6e8ad9a39de86abb\n", inode) == {4242},
-        "observed lsof pipe inode format was not parsed")
-
-    supervisor = Supervisor()
-    reader, writer = os.pipe()
-    child = subprocess.Popen(
-        [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(30)"],
-        start_new_session=True, pass_fds=(writer,), stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
-    supervisor.pipe_writers = lambda _inode: {child.pid}
-    sent = []
-    real_kill = os.kill
-
-    def tracked_kill(pid, signum):
-        if pid == child.pid:
-            sent.append(signum)
-        return real_kill(pid, signum)
-
-    try:
-        require(select.select([child.stdout], [], [], 2)[0],
-                "escaped writer startup timed out")
-        require(child.stdout.readline().strip() == "ready", "escaped writer failed to start")
-        child.stdout.close()
-        os.close(writer)
-        writer = None
-        os.kill = tracked_kill
-        with os.fdopen(reader, "rb", buffering=0) as lifetime:
-            supervisor.reap_pipe_writers(lifetime)
-            supervisor.confirm_pipe_eof(lifetime)
-        require(signal.SIGTERM in sent and signal.SIGKILL in sent,
-                "escaped writer did not receive bounded TERM then KILL")
-        child.wait(timeout=2)
-        print("self-test: escaped writer TERM→KILL and pipe EOF confirmed")
-    finally:
-        os.kill = real_kill
-        if child.stdout and not child.stdout.closed:
-            child.stdout.close()
-        for fd in (reader, writer):
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        if child.poll() is None:
-            real_kill(child.pid, signal.SIGKILL)
-            child.wait(timeout=2)
-
-    with tempfile.TemporaryDirectory(prefix="clicky-self-test-") as root:
-        home = Path(root) / "private-home"
-        keys = home / "Library" / "Keychains"
-        keys.mkdir(parents=True, mode=0o700)
-        for directory in (home, home / "Library", keys):
-            directory.chmod(0o700)
-        keychain = keys / "clicky-probe-neutral.keychain-db"
-        keychain.write_text("retained keychain")
-        failed = Supervisor()
-        reader, writer = os.pipe()
-        child = subprocess.Popen(
-            [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(30)"],
-            start_new_session=True, pass_fds=(writer,), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-        )
-        try:
-            require(select.select([child.stdout], [], [], 2)[0],
-                    "unregister failure writer startup timed out")
-            require(child.stdout.readline().strip() == "ready",
-                    "unregister failure writer failed to start")
-            child.stdout.close()
-            os.close(writer)
-            writer = None
-
-            def unregister_failure(supervisor):
-                supervisor.group = None
-                supervisor.lifetime_confirmed = False
-                raise RuntimeError("pipe writer scan failed")
-
-            failed.command = lambda *_args, **_kwargs: unregister_failure(failed)
-            fixture = Fixture(home, failed)
-            fixture.directories = {path: path.lstat() for path in (home, home / "Library", keys)}
-            fixture.file = os.open(keychain, os.O_RDONLY | os.O_NOFOLLOW)
-            fixture.locked = True
+    for mode in ('normal', 'timeout', 'cancel', 'overflow', 'missing EOF', 'denied'):
+        fake = FakeTerminal(mode)
+        log = StringIO()
+        with redirect_stderr(log), redirect_stdout(log), patch.object(time, 'monotonic', side_effect=range(100)), \
+                patch.dict(globals(), CANCEL=int(mode == 'cancel')):
             try:
-                try:
-                    fixture.cleanup()
-                except RuntimeError as exc:
-                    require("EOF confirmation" in str(exc),
-                            "cleanup failed for an unexpected reason")
-                else:
-                    raise RuntimeError("cleanup passed after unregister pipe scan failure")
-                require(child.poll() is None and home.is_dir()
-                        and keychain.read_text() == "retained keychain"
-                        and fixture.owned(keychain) and not failed.lifetime_confirmed
-                        and failed.status == 1,
-                        "unregister pipe scan failure removed protected paths or lost failure")
-            finally:
-                os.close(fixture.file)
-        finally:
-            if child.stdout and not child.stdout.closed:
-                child.stdout.close()
-            os.close(reader)
-            if child.poll() is None:
-                child.send_signal(signal.SIGTERM)
-                try:
-                    child.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait(timeout=2)
-            if writer is not None:
-                os.close(writer)
-    print("self-test: unregister pipe scan failure preserved keychain path and private HOME while child remained alive")
+                result = fake.collect(0 if mode == 'timeout' else 5)
+            except RuntimeError as exc:
+                expected = {'timeout': 'login timed out', 'cancel': 'login cancelled',
+                            'missing EOF': 'login timed out'}.get(mode, 'excessive login output')
+                require(str(exc) == expected and mode != 'normal', 'primary terminal failure lost')
+            else:
+                require(mode == 'normal' and receipts(*result) == (True, True), 'unexpected terminal success')
+        expected_signals = [] if mode in ('normal', 'missing EOF') else [signal.SIGTERM, signal.SIGKILL]
+        require(fake.sent == expected_signals, 'incorrect login escalation')
+        require(fake.complete() == (mode not in ('missing EOF', 'denied')), 'incorrect terminal evidence')
+        if not fake.complete():
+            require('VM disposal required' in log.getvalue() and 'recovery failed' in log.getvalue(),
+                    'missing recovery evidence')
 
 
-def main():
-    if sys.argv[1:] == ["--self-test"]:
-        self_test_observability()
-        self_test_escaped_writer()
-        self_test_cleanup_evidence()
-        self_test_partial_setup_cleanup()
-        self_test_post_transfer_filesystem_pin()
-        return 0
-    if sys.argv[1:] == ["--self-test-escaped-writer"]:
-        self_test_escaped_writer()
-        return 0
-    require(not sys.argv[1:], "unexpected arguments")
-    require(sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true"
-            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-            and os.environ.get("CLICKY_NATIVE_CREDENTIAL_SMOKE") == "1"
-            and Path(os.environ["RUNNER_TEMP"]).is_absolute(), "requires hosted macOS smoke")
+def self_test():
+    def rejected(function, *args):
+        try:
+            function(*args)
+        except RuntimeError:
+            return
+        raise AssertionError('unsafe input accepted')
+
+    good = [123456, 501, (501, 300), (123456, 301), 123456, 123456, {20}]
+    identity(*good)
+    for index, value in [(0, 0), (1, 123456), (2, (123456, 300)), (3, (501, 301)),
+                         (3, (123456, 300)), (3, (123456, 0)), (4, 501), (5, 0), (6, {80})]:
+        bad = good.copy()
+        bad[index] = value
+        rejected(identity, *bad)
+    report = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+    receipt = 'test ' + CASE + ' ... fixture\n' + DONE + '\n' + report
+    require_success(receipt)
+    for text in (report, DONE, DONE + '\n' + report, receipt.replace(CASE, 'other'),
+                 receipt.replace('1 passed', '0 passed'), receipt + '\n' + DONE):
+        rejected(require_success, text)
+    for status in (None, 0, 256):
+        for size in range(5):
+            for markers in itertools.product((EMPTY, NO_WRITER, END), repeat=size):
+                expected = {(0, (EMPTY, END)): (True, True),
+                            (256, (EMPTY,)): (True, False),
+                            (256, (NO_WRITER,)): (True, False)}.get((status, markers), (False, False))
+                require(receipts(status, ['diagnostic', *markers]) == expected, 'incorrect receipt gate')
+    terminal_self_test()
+    dummy = {'reason': 'compiler-artifact', 'target': {'kind': ['test'], 'name': 'native_credential_smoke'},
+             'profile': {'test': True}, 'executable': '/synthetic/native_credential_smoke-000'}
+    rejected(artifact, [])
+    rejected(artifact, [dummy, dummy])
+    require(str(artifact([dummy])) == dummy['executable'], 'artifact mismatch')
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root).resolve()
+        pin(path, os.getuid(), 0o700)
+        alias = path / 'alias'
+        alias.symlink_to(path)
+        rejected(pin, alias, os.getuid(), 0o700)
+    code, text = supervised([sys.executable, '-IB', '-c', f'print({receipt!r})'])
+    require(code == 0, 'synthetic child failed')
+    require_success(text)
+    rejected(require_success, supervised([sys.executable, '-IB', '-c', 'pass'])[1])
+    from contextlib import redirect_stderr
+    from io import StringIO
+    with redirect_stderr(StringIO()):
+        rejected(supervised, [sys.executable, '-IB', '-c', 'import time; time.sleep(10)'], 0.1)
+    print('self-test: identity, directory, executable, process group, EOF, terminal recovery and 363 receipt cases passed')
+
+
+if __name__ == '__main__':
     os.umask(0o077)
-    for name, directory in (("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")):
-        if not os.environ.get(name):
-            os.environ[name] = str(Path.home() / directory)
-
-    supervisor = Supervisor()
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, supervisor.cancel)
-
-    fixture = Fixture(Path(tempfile.mkdtemp(prefix="clicky-native-home.", dir=os.environ["RUNNER_TEMP"])), supervisor)
-    try:
-        os.environ["HOME"] = str(fixture.home)
-        supervisor.attempt("native smoke", fixture.run)
-    finally:
-        supervisor.attempt("cleanup", fixture.cleanup)
-        supervisor.attempt("verify HOME removal", fixture.verify_home_removed)
-        for fd in (fixture.file, fixture.lock):
-            if fd is not None:
-                supervisor.attempt("close fixture descriptor", os.close, fd)
-    if supervisor.cancelled:
-        print(f"runner cancellation received (signal {supervisor.cancelled})", file=sys.stderr)
-    return supervisor.status
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+        signal.signal(sig, cancel)
+    if sys.argv[1:] == ['--self-test']:
+        self_test()
+    elif sys.argv[1:] == ['--hosted']:
+        hosted()
+    elif sys.argv[1:2] == ['--inside']:
+        try:
+            inside()
+        except Exception:
+            if not WRITER_STARTED:
+                print(NO_WRITER, flush=True)
+            raise
+    else:
+        raise SystemExit('explicit mode required')
