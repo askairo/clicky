@@ -42,9 +42,13 @@ PREFLIGHT = 'PREFLIGHT8:'
 
 # Observation only. Neither receipt parser nor the preflight gate consumes these
 # fields. No exception text, raw process output or supplied labels cross the PTY.
+LIBRARY_CHILDREN = {'Caches': 'caches', 'Preferences': 'prefs', 'Keychains': 'keys'}
+LIBRARY_STAGES = tuple(f'{label}-{check}' for label in ('library', *LIBRARY_CHILDREN.values())
+                       for check in ('type', 'owner', 'mode', 'path')) + ('library-pin',) + tuple(
+                           f'{label}-nonempty' for label in LIBRARY_CHILDREN.values())
 LOGIN_STAGES = ('account', 'identity', 'account-map', 'membership', 'login-pin', 'test-pin',
-                'audit-read', 'audit-match', 'login-extra', 'login-library', 'login-store',
-                'login-metadata', 'login-changed')
+                'audit-read', 'audit-match', 'login-extra', 'library-unknown',
+                'login-metadata', 'login-changed') + LIBRARY_STAGES
 INNER_STAGES = LOGIN_STAGES + ('unknown', 'test-empty', 'probe', 'setup', 'writer',
                 'native-exit', 'crud-proof', 'cleanup', 'complete')
 SUPERVISOR_STAGES = LOGIN_STAGES + ('test-empty', 'profile', 'login-clean', 'preflight', 'launch', 'receipt',
@@ -256,8 +260,22 @@ def supervised(args, timeout=90, *, detail=None, cwd=None):
         return child.returncode, raw.decode('utf-8', errors='replace')
 
 
-def login_state(home, uid, home_id, diagnostic):
-    # The account directory was empty before the pinned bootstrap profile.
+def library_pin(path, uid, label, diagnostic):
+    # Labels come only from the fixed allowlist, never from directory names.
+    diagnostic.stage = label + '-type'
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode), 'not a directory')
+    diagnostic.stage = label + '-owner'
+    require(info.st_uid == uid, 'wrong owner')
+    diagnostic.stage = label + '-mode'
+    require(stat.S_IMODE(info.st_mode) == 0o700, 'wrong permissions')
+    diagnostic.stage = label + '-path'
+    require(path.resolve(strict=True) == path, 'noncanonical directory')
+    return f'{info.st_dev}:{info.st_ino}'
+
+
+def login_state(home, uid, home_id, diagnostic, library_id):
+    # Library was freshly created and pinned before account ownership transfer.
     # Recognize only empty system directories and canonical default encoding
     # metadata. Never traverse a link or read any entry in a store directory.
     diagnostic.stage = 'login-pin'
@@ -278,13 +296,18 @@ def login_state(home, uid, home_id, diagnostic):
             state[entry] = (info.st_dev, info.st_ino, info.st_ctime_ns)
             continue
         require(entry.name == 'Library', 'unexpected login entry')
-        diagnostic.stage = 'login-library'
-        state[entry] = pin(entry, uid, 0o700)
+        state[entry] = library_pin(entry, uid, 'library', diagnostic)
+        diagnostic.stage = 'library-pin'
+        require(state[entry] == library_id, 'replaced login library')
         for directory in entry.iterdir():
-            diagnostic.stage = 'login-store' if directory.name == 'Keychains' else 'login-library'
-            require(directory.name in ('Caches', 'Preferences', 'Keychains'), 'unexpected library entry')
-            state[directory] = pin(directory, uid, 0o700)
+            diagnostic.stage = 'library-unknown'
+            label = LIBRARY_CHILDREN.get(directory.name)
+            require(label is not None, 'unexpected library entry')
+            state[directory] = library_pin(directory, uid, label, diagnostic)
+            diagnostic.stage = label + '-nonempty'
             require(not any(directory.iterdir()), 'nonempty login library')
+    diagnostic.stage = 'library-pin'
+    require(state.get(home / 'Library') == library_id, 'missing login library')
     return state
 
 
@@ -293,7 +316,7 @@ def check_account(args, diagnostic):
             and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
             and os.environ.get('GITHUB_ACTIONS') == 'true' and not CANCEL, 'untrusted login')
     uid, runner, auid, session = map(int, args[:4])
-    name, login_id, test_id, executable = args[4:]
+    name, login_id, test_id, executable, library_id = args[4:]
     login = Path(os.environ['HOME'])
     home = login.parent / ('clicky-native-home.' + name)
     require(login.parent.parent == Path('/private/tmp') and login.parent.name.startswith('clicky-session.')
@@ -314,7 +337,7 @@ def check_account(args, diagnostic):
     require(pin(login, uid, 0o700) == login_id, 'unexpected login directory')
     diagnostic.stage = 'test-pin'
     require(test_id != login_id and pin(home, uid, 0o700) == test_id, 'unexpected test HOME')
-    return uid, runner, (auid, session), login, login_id, home, test_id, executable, groups
+    return uid, runner, (auid, session), login, login_id, home, test_id, executable, library_id, groups
 
 
 def checked_audit(diagnostic, expected=None):
@@ -336,8 +359,8 @@ def verified_account(args, diagnostic, expected=None):
 
 def inside(detail):
     account, current = verified_account(sys.argv[4:], detail, tuple(map(int, sys.argv[2:4])))
-    uid, _, _, login, login_id, home, *_ = account
-    login_state(login, uid, login_id, detail)
+    uid, _, _, login, login_id, home, _, _, library_id, _ = account
+    login_state(login, uid, login_id, detail, library_id)
     detail.stage = 'test-empty'
     require(not any(home.iterdir()), 'reused test HOME')
     # An early identity or directory failure cannot attest safe removal.
@@ -351,7 +374,7 @@ def inside(detail):
 
 def checked_phase(detail, account, current):
     global WRITER_STARTED
-    uid, runner, baseline, _, _, home, home_id, executable, groups = account
+    uid, runner, baseline, _, _, home, home_id, executable, _, groups = account
     mode = sys.argv[1]
     detail.stage = 'probe'
     if mode in ('--zero', '--nonzero'):
@@ -699,7 +722,7 @@ def classify_steps(steps):
 
 def run_session(nonce, profile_id, args, observation):
     account, current = verified_account(args, observation)
-    uid, runner, _, home, home_id, test_home, test_id, _, _ = account
+    uid, runner, _, home, home_id, test_home, test_id, _, library_id, _ = account
     observation.stage = 'profile'
     profile = home / '.profile'
     info = profile.lstat()
@@ -707,12 +730,12 @@ def run_session(nonce, profile_id, args, observation):
             and stat.S_IMODE(info.st_mode) == 0o444 and f'{info.st_dev}:{info.st_ino}' == profile_id,
             'unexpected login profile')
     profile.unlink()
-    initial = login_state(home, uid, home_id, observation)
+    initial = login_state(home, uid, home_id, observation, library_id)
 
     def unchanged():
         observation.stage = 'test-pin'
         require(pin(test_home, uid, 0o700) == test_id, 'test HOME changed')
-        state = login_state(home, uid, home_id, observation)
+        state = login_state(home, uid, home_id, observation, library_id)
         observation.stage = 'login-changed'
         require(state == initial, 'login state changed')
 
@@ -790,17 +813,25 @@ def bootstrap_profile(home, nonce, args):
     # login without -f only starts the account's configured login shell. No
     # commands are typed into that shell or installed in a system profile.
     profile = home / '.profile'
-    with profile.open('x', encoding='ascii') as output:
-        meta = os.fstat(output.fileno())
-        command = ['/usr/bin/env', '-i', 'HOME=' + str(home), 'PATH=' + CLEAN['PATH'], 'LC_ALL=C',
-                   'GITHUB_ACTIONS=true', 'RUNNER_ENVIRONMENT=github-hosted', 'CLICKY_TRUSTED_PR=true',
-                   '/usr/bin/python3', '-IB', str(home.parent / 'session.py'), '--session', nonce,
-                   f'{meta.st_dev}:{meta.st_ino}', *args]
-        uid = int(args[0])
-        output.write('set +x\nunset HISTFILE\n')
-        output.write(f'test "$(/usr/bin/id -ru)" = {uid} && test "$(/usr/bin/id -u)" = {uid} || exit 1\n')
-        output.write('exec ' + shlex.join(command) + '\nexit 1\n')
-        os.fchmod(output.fileno(), 0o444)
+    meta = None
+    try:
+        with profile.open('x', encoding='ascii') as output:
+            meta = os.fstat(output.fileno())
+            command = ['/usr/bin/env', '-i', 'HOME=' + str(home), 'PATH=' + CLEAN['PATH'], 'LC_ALL=C',
+                       'GITHUB_ACTIONS=true', 'RUNNER_ENVIRONMENT=github-hosted', 'CLICKY_TRUSTED_PR=true',
+                       '/usr/bin/python3', '-IB', str(home.parent / 'session.py'), '--session', nonce,
+                       f'{meta.st_dev}:{meta.st_ino}', *args]
+            uid = int(args[0])
+            output.write('set +x\nunset HISTFILE\n')
+            output.write(f'test "$(/usr/bin/id -ru)" = {uid} && test "$(/usr/bin/id -u)" = {uid} || exit 1\n')
+            output.write('exec ' + shlex.join(command) + '\nexit 1\n')
+            os.fchmod(output.fileno(), 0o444)
+    except Exception:
+        if meta is not None:
+            with cleanup_evidence('partial profile initialization'):
+                require(os.path.samestat(profile.lstat(), meta), 'changed partial profile')
+                profile.unlink()
+        raise
     return meta
 
 
@@ -827,14 +858,25 @@ def authenticate(name, uid, record, guid, home, home_id, gate):
 
 
 def new_private_home(path, runner, pins):
+    return new_directory(path, runner, pins)[0]
+
+
+def new_directory(path, runner, pins):
     path.mkdir(mode=0o700)
-    # Keep both directory inodes allocated through the final removal checks.
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    pins.callback(os.close, fd)
-    info = os.fstat(fd)
-    expected = f'{info.st_dev}:{info.st_ino}'
-    require(pin(path, runner, 0o700) == expected and not any(path.iterdir()), 'new directory not empty')
-    return expected
+    expected = pin(path, runner, 0o700)
+    try:
+        # Keep each inode allocated through the final removal checks.
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        pins.callback(os.close, fd)
+        info = os.fstat(fd)
+        require(f'{info.st_dev}:{info.st_ino}' == expected and pin(path, runner, 0o700) == expected
+                and not any(path.iterdir()), 'unexpected new directory')
+        return expected, fd
+    except Exception:
+        with cleanup_evidence('partial directory initialization'):
+            require(pin(path, runner, 0o700) == expected, 'changed partial directory')
+            path.rmdir()
+        raise
 
 
 @contextmanager
@@ -846,6 +888,32 @@ def cleanup_step(step):
         print(f'cleanup step={step} error={fault(exc)} exit={code}', file=sys.stderr, flush=True)
         raise
     print(f'cleanup step={step} ok', flush=True)
+
+
+def rollback_transfer(home, test_home, home_id, test_id, runner, uid):
+    # Only after a completed chown and before authentication. A multi-path
+    # chown may have applied to a subset. Never follow links or change an
+    # unpinned directory. The runner needs its original access to remove the
+    # pinned bootstrap file and empty Library, not access to a used account.
+    pending = []
+    for path, expected in ((home, home_id), (test_home, test_id)):
+        owner = path.lstat().st_uid
+        require(owner in (runner, uid) and pin(path, owner, 0o700) == expected,
+                'unverified partial transfer')
+        if owner == uid:
+            pending.append(str(path))
+    if pending:
+        run(SUDO + ['/usr/sbin/chown', '-h', str(runner), *pending])
+    require(pin(home, runner, 0o700) == home_id and pin(test_home, runner, 0o700) == test_id,
+            'unconfirmed ownership rollback')
+
+
+def remove_initial_library(library, library_id, runner, uid):
+    owner = library.lstat().st_uid
+    require(owner in (runner, uid) and pin(library, owner, 0o700) == library_id,
+            'changed initial library')
+    # The parent belongs to the runner. rmdir cannot remove unknown contents.
+    library.rmdir()
 
 
 def hosted():
@@ -886,6 +954,7 @@ def hosted_run(pins):
         raise RuntimeError('existing account')
     stage = Path(tempfile.mkdtemp(prefix='clicky-session.', dir='/private/tmp'))
     home = stage / ('clicky-login-home.' + name)
+    library = home / 'Library'
     test_home = stage / ('clicky-native-home.' + name)
     script, binary = stage / 'session.py', stage / source.name
     created = False
@@ -894,7 +963,8 @@ def hosted_run(pins):
     safe = True
     stage_mode = 0o700
     stage_id = pin(stage, runner, stage_mode)
-    home_id = test_id = None
+    home_id = test_id = library_id = None
+    transferring = False
     try:
         for src, dst, mode in ((Path(__file__), script, 0o444), (source, binary, 0o555)):
             shutil.copyfile(src, dst)
@@ -917,15 +987,39 @@ def hosted_run(pins):
                 and pwd.getpwuid(uid).pw_name == name and pin(home, runner, 0o700) == home_id,
                 'unverified account setup')
         nonce = secrets.token_hex(24)
-        args = [str(uid), str(runner), *map(str, runner_audit), name, home_id, test_id, str(binary)]
         require(not any(home.iterdir()), 'unexpected new HOME contents')
+        library_id, library_fd = new_directory(library, runner, pins)
+        args = [str(uid), str(runner), *map(str, runner_audit), name, home_id, test_id, str(binary), library_id]
         profile_meta = bootstrap_profile(home, nonce, args)
         require(pin(home, runner, 0o700) == home_id, 'private HOME changed during initialization')
         require(pin(test_home, runner, 0o700) == test_id and not any(test_home.iterdir()), 'test HOME changed')
-        run(SUDO + ['/usr/sbin/chown', '-h', f'{uid}:20', str(home), str(test_home)])
-        home_owner = uid
+        require(pin(library, runner, 0o700) == library_id, 'initial library replaced')
+        if any(library.iterdir()):
+            print('setup step=library-nonempty', file=sys.stderr)
+            raise RuntimeError('unexpected initial library contents')
+        require(set(home.iterdir()) == {library, home / '.profile'}, 'unexpected initial HOME contents')
+        require(not CANCEL and account_matches(record, guid), 'account changed before transfer')
+        transferring = True
+        safe = False
+        try:
+            run(SUDO + ['/usr/sbin/chown', '-h', f'{uid}:20', str(library), str(test_home), str(home)])
+        except subprocess.CalledProcessError as exc:
+            safe = exc.returncode > 0
+            raise
+        safe = True
+        # Traversal of the login HOME now belongs to the new account. Verify
+        # the held descriptor here and the directory entry in that session.
+        transferred = os.fstat(library_fd)
+        if transferred.st_uid != uid:
+            print('setup step=library-owner', file=sys.stderr)
+            raise RuntimeError('unconfirmed Library transfer')
+        if stat.S_IMODE(transferred.st_mode) != 0o700:
+            print('setup step=library-mode', file=sys.stderr)
+            raise RuntimeError('unconfirmed Library mode')
         require(not CANCEL and pin(home, uid, 0o700) == home_id
                 and pin(test_home, uid, 0o700) == test_id, 'unexpected HOME ownership')
+        home_owner = uid
+        transferring = False
         safe = False
         gate = (nonce, uid, runner, runner_audit)
         status, lines = authenticate(name, uid, record, guid, home, home_id, gate)
@@ -938,9 +1032,15 @@ def hosted_run(pins):
         require(success, 'login failed or incomplete native receipt')
     finally:
         with cleanup_evidence('account and HOME cleanup'):
+            if not safe:
+                print('cleanup step=authorization withheld; VM disposal required', file=sys.stderr)
+                raise RuntimeError('unconfirmed transfer or login lifecycle')
             with cleanup_step('stage-pin'):
-                require(safe, 'unconfirmed login or writer cleanup; withholding removal for VM disposal')
                 require(pin(stage, runner, stage_mode) == stage_id, 'staging identity changed')
+            if transferring:
+                with cleanup_step('transfer-rollback'):
+                    require(account_matches(record, guid), 'changed account during transfer')
+                    rollback_transfer(home, test_home, home_id, test_id, runner, uid)
             if home_id is not None:
                 with cleanup_step('login-pin'):
                     require(pin(home, home_owner, 0o700) == home_id, 'changed login directory')
@@ -953,6 +1053,10 @@ def hosted_run(pins):
                     if home_owner == uid:
                         require(pwd.getpwuid(uid).pw_name == name and pwd.getpwnam(name).pw_dir == str(home),
                                 'account or HOME mapping changed')
+            if library_id is not None and home_owner == runner:
+                with cleanup_step('initial-library-rmdir'):
+                    require(pin(home, runner, 0o700) == home_id, 'changed initial HOME')
+                    remove_initial_library(library, library_id, runner, uid)
             if test_id is not None:
                 with cleanup_step('test-rmdir'):
                     require(pin(test_home, home_owner, 0o700) == test_id, 'changed test HOME')
@@ -1134,7 +1238,7 @@ def diagnostic_self_test(rejected):
     for case, effects in cases.items():
         with tempfile.TemporaryDirectory() as root:
             home = Path(root)
-            account = (current[0], 501, (501, 300), home, 'login', home, 'pin', 'synthetic', {20})
+            account = (current[0], 501, (501, 300), home, 'login', home, 'pin', 'synthetic', 'library', {20})
             # Exercise the real supervisor, including the anonymous pipe and
             # output cap. No process or signal may escape the synthetic setup.
             fake_os = Mock(wraps=os, environ={}, devnull=os.devnull, write=Mock(), umask=Mock())
@@ -1262,23 +1366,24 @@ def home_self_test(rejected):
         metadata.chmod(0o600)
         keys = login / 'Library' / 'Keychains'
         keys.mkdir(parents=True, mode=0o700)
-        state = login_state(login, owner, login_id, diagnostic)
+        library_id = pin(login / 'Library', owner, 0o700)
+        state = login_state(login, owner, login_id, diagnostic, library_id)
         require(metadata in state and keys in state and not any(home.iterdir()), 'login state not isolated')
         foreign = keys / 'foreign'
         foreign.write_bytes(b'keep')
-        rejected(login_state, login, owner, login_id, diagnostic)
-        require(diagnostic.stage == 'login-store' and foreign.read_bytes() == b'keep', 'foreign store ignored')
+        rejected(login_state, login, owner, login_id, diagnostic, library_id)
+        require(diagnostic.stage == 'keys-nonempty' and foreign.read_bytes() == b'keep', 'foreign store ignored')
         foreign.unlink()
         metadata.write_bytes(b'unrecognized')
-        rejected(login_state, login, owner, login_id, diagnostic)
+        rejected(login_state, login, owner, login_id, diagnostic, library_id)
         require(diagnostic.stage == 'login-metadata' and metadata.exists(), 'unknown metadata removed')
         metadata.unlink()
         metadata.symlink_to(home)
-        rejected(login_state, login, owner, login_id, diagnostic)
+        rejected(login_state, login, owner, login_id, diagnostic, library_id)
         metadata.unlink()
         foreign = home / 'foreign'
         foreign.write_bytes(b'keep')
-        account = (123456, 501, (501, 300), login, login_id, home, home_id, 'synthetic', {20})
+        account = (123456, 501, (501, 300), login, login_id, home, home_id, 'synthetic', library_id, {20})
         fake = Mock()
         fake.getuid.return_value = fake.geteuid.return_value = 123456
         with patch.dict(globals(), os=fake, check_account=lambda *_: account,
@@ -1297,7 +1402,7 @@ def home_self_test(rejected):
         require(foreign.read_bytes() == b'keep', 'foreign test file changed')
         login.rename(login.with_name('previous'))
         login.mkdir(mode=0o700)
-        rejected(login_state, login, owner, login_id, diagnostic)
+        rejected(login_state, login, owner, login_id, diagnostic, library_id)
         require(diagnostic.stage == 'login-pin', 'replaced login directory accepted')
 
 
@@ -1322,7 +1427,6 @@ def login_cleanup_self_test(rejected):
             home = login.with_name('test')
             login_id = new_private_home(login, owner, pins)
             home_id = new_private_home(home, owner, pins)
-            account = (uid, owner, gate[3], login, login_id, home, home_id, 'synthetic', {20})
             profile = login / '.profile'
             profile.touch()
             profile.chmod(0o444)
@@ -1332,6 +1436,8 @@ def login_cleanup_self_test(rejected):
             encoding.chmod(0o600)
             directory = login / 'Library' / 'Preferences'
             directory.mkdir(mode=0o700, parents=True)
+            library_id = pin(login / 'Library', owner, 0o700)
+            account = (uid, owner, gate[3], login, login_id, home, home_id, 'synthetic', library_id, {20})
             foreign = (home if change == 'test' else login) / 'unknown'
             tty = Mock()
             tty.buffer.readline.return_value = b'proceed-cleanup-test\n'
@@ -1370,7 +1476,7 @@ def login_cleanup_self_test(rejected):
 
             with patch.dict(globals(), audit=audit_mock, check_account=lambda *_: account,
                             pin=lambda path, _, mode: real_pin(path, owner, mode),
-                            login_state=lambda path, _, ident, diag: real_state(path, owner, ident, diag)), \
+                            login_state=lambda path, _, ident, diag, lib: real_state(path, owner, ident, diag, lib)), \
                     patch.object(os, 'getuid', return_value=uid), patch.object(os, 'geteuid', effective), \
                     patch.object(Path, 'unlink', remove), patch.object(subprocess, 'run', launch), \
                     patch.object(sys, 'stdin', tty), \
@@ -1397,6 +1503,71 @@ def login_cleanup_self_test(rejected):
                         require(foreign.read_bytes() == b'keep', 'foreign entry removed')
                 if replies[-1][0]:
                     require(observed.detail[2] == 'check', 'primary diagnostic lost')
+
+
+def library_self_test(rejected):
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+
+    owner = os.getuid()
+    nonce = 'd' * 48
+    with tempfile.TemporaryDirectory() as root, ExitStack() as pins:
+        home = Path(root).resolve()
+        home_id = pin(home, owner, 0o700)
+        library = home / 'Library'
+        with patch.object(os, 'open', side_effect=RuntimeError('synthetic open failure')):
+            rejected(new_directory, library, owner, pins)
+        require(not library.exists(), 'partial directory left behind')
+        with patch.object(os, 'fchmod', side_effect=RuntimeError('synthetic profile failure')):
+            rejected(bootstrap_profile, home, nonce, ['123456'])
+        require(not (home / '.profile').exists(), 'partial bootstrap profile left behind')
+        library_id, _ = new_directory(library, owner, pins)
+        state = Observation()
+
+        def expect(stage):
+            rejected(login_state, home, owner, home_id, state, library_id)
+            require(state.stage == stage, 'wrong library diagnosis')
+            inner = InnerDiagnostic()
+            inner.stage = stage
+            state.detail = parse_detail(inner.encode())
+            log = StringIO()
+            with redirect_stdout(log):
+                display_diagnostic(state.frame(nonce).encode(), nonce)
+            require('stage=' + stage + ' ' in log.getvalue() and 'supervisor=' + stage + ' ' in log.getvalue()
+                    and 'untrusted' not in log.getvalue() and str(home) not in log.getvalue(),
+                    'diagnostic missing or not sanitized')
+
+        entries = [(library, 'library')]
+        entries.extend((library / name, label) for name, label in LIBRARY_CHILDREN.items())
+        for path, label in entries:
+            if path != library:
+                path.mkdir(mode=0o700)
+            path.chmod(0o755)
+            expect(label + '-mode')
+            path.chmod(0o700)
+            rejected(library_pin, path, owner + 1, label, state)
+            require(state.stage == label + '-owner', 'wrong owner accepted')
+            foreign = path / 'untrusted'
+            foreign.write_bytes(b'keep')
+            expect('library-unknown' if path == library else label + '-nonempty')
+            require(foreign.read_bytes() == b'keep', 'unknown entry modified')
+            foreign.unlink()
+            # Keep the saved entry outside the directory being enumerated.
+            with tempfile.TemporaryDirectory(dir=home.parent) as holding:
+                saved = Path(holding) / 'saved'
+                path.rename(saved)
+                path.symlink_to(saved)
+                expect(label + '-type')
+                path.unlink()
+                saved.rename(path)
+            if path != library:
+                path.rmdir()
+        remove_initial_library(library, library_id, owner, owner + 1)
+        library.mkdir(mode=0o700)
+        expect('library-pin')
+        rejected(remove_initial_library, library, library_id, owner, owner + 1)
+        require(library.exists(), 'changed Library removed')
 
 
 def self_test():
@@ -1430,6 +1601,7 @@ def self_test():
     terminal_self_test()
     session_self_test(rejected)
     home_self_test(rejected)
+    library_self_test(rejected)
     login_cleanup_self_test(rejected)
     diagnostic_self_test(rejected)
     dummy = {'reason': 'compiler-artifact', 'target': {'kind': ['test'], 'name': 'native_credential_smoke'},
@@ -1453,7 +1625,7 @@ def self_test():
         rejected(supervised, [sys.executable, '-IB', '-c', 'import time; time.sleep(10)'], 0.1)
     print('self-test: identity, directory, executable, process group, EOF, terminal recovery, '
           '363 receipt cases, authentication, session handshake, separate homes, '
-          '54 login cleanup cases and diagnostic isolation passed')
+          '54 login cleanup cases, Library initialization and diagnostic isolation passed')
 
 
 if __name__ == '__main__':
