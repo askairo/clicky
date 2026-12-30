@@ -42,9 +42,11 @@ PREFLIGHT = 'PREFLIGHT8:'
 
 # Observation only. Neither receipt parser nor the preflight gate consumes these
 # fields. No exception text, raw process output or supplied labels cross the PTY.
-LIBRARY_CHILDREN = {'Caches': 'caches', 'Preferences': 'prefs', 'Keychains': 'keys'}
-LIBRARY_STAGES = tuple(f'{label}-{check}' for label in ('library', *LIBRARY_CHILDREN.values())
-                       for check in ('type', 'owner', 'mode', 'path')) + ('library-pin', 'prefs-pin') + tuple(
+# Insertion order is the creation order, including in the pinned bootstrap arguments.
+LIBRARY_CHILDREN = {'Keychains': 'keys', 'Preferences': 'prefs', 'Caches': 'caches'}
+LIBRARY_MODES = {'library': 0o700, 'keys': 0o700, 'prefs': 0o500, 'caches': 0o700}
+LIBRARY_STAGES = tuple(f'{label}-{check}' for label in LIBRARY_MODES
+                       for check in ('type', 'owner', 'mode', 'path', 'pin')) + tuple(
                            f'{label}-nonempty' for label in LIBRARY_CHILDREN.values())
 LOGIN_STAGES = ('account', 'identity', 'account-map', 'membership', 'login-pin', 'test-pin',
                 'audit-read', 'audit-match', 'login-extra', 'library-unknown',
@@ -268,14 +270,15 @@ def library_pin(path, uid, label, diagnostic):
     diagnostic.stage = label + '-owner'
     require(info.st_uid == uid, 'wrong owner')
     diagnostic.stage = label + '-mode'
-    require(stat.S_IMODE(info.st_mode) == (0o500 if label == 'prefs' else 0o700), 'wrong permissions')
+    require(stat.S_IMODE(info.st_mode) == LIBRARY_MODES[label], 'wrong permissions')
     diagnostic.stage = label + '-path'
     require(path.resolve(strict=True) == path, 'noncanonical directory')
     return f'{info.st_dev}:{info.st_ino}'
 
 
 def login_state(home, uid, home_id, diagnostic, directory_ids):
-    library_id, prefs_id = directory_ids
+    library_id, *child_ids = directory_ids
+    require(len(child_ids) == len(LIBRARY_CHILDREN), 'incomplete library pins')
     # Library was freshly created and pinned before account ownership transfer.
     # Recognize only empty system directories and canonical default encoding
     # metadata. Never traverse a link or read any entry in a store directory.
@@ -300,20 +303,20 @@ def login_state(home, uid, home_id, diagnostic, directory_ids):
         state[entry] = library_pin(entry, uid, 'library', diagnostic)
         diagnostic.stage = 'library-pin'
         require(state[entry] == library_id, 'replaced login library')
-        for directory in entry.iterdir():
-            diagnostic.stage = 'library-unknown'
-            label = LIBRARY_CHILDREN.get(directory.name)
-            require(label is not None, 'unexpected library entry')
+        diagnostic.stage = 'library-unknown'
+        names = {path.name for path in entry.iterdir()}
+        require(names <= LIBRARY_CHILDREN.keys(), 'unexpected library entry')
+        for (name, label), expected in zip(LIBRARY_CHILDREN.items(), child_ids):
+            diagnostic.stage = label + '-pin'
+            require(name in names, 'missing login directory')
+            directory = entry / name
             state[directory] = library_pin(directory, uid, label, diagnostic)
-            if label == 'prefs':
-                diagnostic.stage = 'prefs-pin'
-                require(state[directory] == prefs_id, 'replaced Preferences')
+            diagnostic.stage = label + '-pin'
+            require(state[directory] == expected, 'replaced login directory')
             diagnostic.stage = label + '-nonempty'
             require(not any(directory.iterdir()), 'nonempty login library')
     diagnostic.stage = 'library-pin'
     require(state.get(home / 'Library') == library_id, 'missing login library')
-    diagnostic.stage = 'prefs-pin'
-    require(state.get(home / 'Library' / 'Preferences') == prefs_id, 'missing Preferences')
     return state
 
 
@@ -322,7 +325,8 @@ def check_account(args, diagnostic):
             and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
             and os.environ.get('GITHUB_ACTIONS') == 'true' and not CANCEL, 'untrusted login')
     uid, runner, auid, session = map(int, args[:4])
-    name, login_id, test_id, executable, library_id, prefs_id = args[4:]
+    name, login_id, test_id, executable, *directory_ids = args[4:]
+    require(len(directory_ids) == len(LIBRARY_MODES), 'invalid directory pins')
     login = Path(os.environ['HOME'])
     home = login.parent / ('clicky-native-home.' + name)
     require(login.parent.parent == Path('/private/tmp') and login.parent.name.startswith('clicky-session.')
@@ -343,7 +347,7 @@ def check_account(args, diagnostic):
     require(pin(login, uid, 0o700) == login_id, 'unexpected login directory')
     diagnostic.stage = 'test-pin'
     require(test_id != login_id and pin(home, uid, 0o700) == test_id, 'unexpected test HOME')
-    return uid, runner, (auid, session), login, login_id, home, test_id, executable, (library_id, prefs_id), groups
+    return uid, runner, (auid, session), login, login_id, home, test_id, executable, tuple(directory_ids), groups
 
 
 def checked_audit(diagnostic, expected=None):
@@ -771,7 +775,7 @@ def run_session(nonce, profile_id, args, observation):
             require(initial[entry] == (info.st_dev, info.st_ino, info.st_ctime_ns), 'replaced metadata')
             entry.unlink()
         else:
-            mode = 0o500 if entry == home / 'Library' / 'Preferences' else 0o700
+            mode = LIBRARY_MODES['library' if entry == home / 'Library' else LIBRARY_CHILDREN[entry.name]]
             require(pin(entry, uid, mode) == initial[entry], 'replaced system directory')
             entry.rmdir()
     require(pin(home, uid, 0o700) == home_id and not any(home.iterdir()), 'login directory not empty')
@@ -915,23 +919,46 @@ def rollback_transfer(home, test_home, home_id, test_id, runner, uid):
             'unconfirmed ownership rollback')
 
 
-def remove_initial_library(library, library_id, runner, uid, prefs_id=None):
+def create_children(library, runner, pins, children):
+    # Register each successful exclusive mkdir immediately for partial rollback.
+    for name, label in LIBRARY_CHILDREN.items():
+        children[name] = new_directory(library / name, runner, pins, LIBRARY_MODES[label])
+
+
+def library_ids(library_id, children):
+    require(tuple(children) == tuple(LIBRARY_CHILDREN), 'incomplete library initialization')
+    return (library_id, *(identity for identity, _ in children.values()))
+
+
+def check_children(library, children, owners):
+    require(set(library.iterdir()) == {library / name for name in children}, 'unexpected library contents')
+    for name, (expected, fd) in children.items():
+        path = library / name
+        info = os.fstat(fd)
+        mode = LIBRARY_MODES[LIBRARY_CHILDREN[name]]
+        require(info.st_uid in owners and f'{info.st_dev}:{info.st_ino}' == expected
+                and pin(path, info.st_uid, mode) == expected, 'changed initial child')
+        # The held descriptor predates transfer. Do not traverse a child as
+        # the runner after ownership changed, or open any contained entry.
+        require(not os.listdir(fd), 'nonempty initial child')
+
+
+def remove_initial_library(library, library_id, runner, uid, children):
     owner = library.lstat().st_uid
     require(owner in (runner, uid) and pin(library, owner, 0o700) == library_id,
             'changed initial library')
-    if prefs_id is not None:
-        # The login HOME was restored first. The runner cannot inspect a child
-        # through the other user's 0700 Library until this parent is restored.
-        if owner == uid:
-            run(SUDO + ['/usr/sbin/chown', '-h', str(runner), str(library)])
-        require(pin(library, runner, 0o700) == library_id, 'unconfirmed Library rollback')
-        prefs = library / 'Preferences'
-        owner = prefs.lstat().st_uid
-        require(owner in (runner, uid) and pin(prefs, owner, 0o500) == prefs_id,
-                'changed initial Preferences')
-        require(set(library.iterdir()) == {prefs}, 'unexpected initial library contents')
-        prefs.rmdir()
-    # The parent belongs to the runner. rmdir cannot remove unknown contents.
+    if owner == uid:
+        run(SUDO + ['/usr/sbin/chown', '-h', str(runner), str(library)])
+    require(pin(library, runner, 0o700) == library_id, 'unconfirmed Library rollback')
+    check_children(library, children, (runner, uid))
+    for name in reversed(children):
+        expected, fd = children[name]
+        path = library / name
+        child_owner = os.fstat(fd).st_uid
+        require(child_owner in (runner, uid) and pin(library, runner, 0o700) == library_id
+                and pin(path, child_owner, LIBRARY_MODES[LIBRARY_CHILDREN[name]]) == expected,
+                'directory changed during rollback')
+        path.rmdir()
     library.rmdir()
 
 
@@ -982,7 +1009,8 @@ def hosted_run(pins):
     safe = True
     stage_mode = 0o700
     stage_id = pin(stage, runner, stage_mode)
-    home_id = test_id = library_id = prefs_id = None
+    home_id = test_id = library_id = None
+    children = {}
     transferring = False
     try:
         for src, dst, mode in ((Path(__file__), script, 0o444), (source, binary, 0o555)):
@@ -1008,31 +1036,31 @@ def hosted_run(pins):
         nonce = secrets.token_hex(24)
         require(not any(home.iterdir()), 'unexpected new HOME contents')
         library_id, library_fd = new_directory(library, runner, pins)
-        prefs = library / 'Preferences'
-        prefs_id, prefs_fd = new_directory(prefs, runner, pins, 0o500)
+        create_children(library, runner, pins, children)
         args = [str(uid), str(runner), *map(str, runner_audit), name, home_id, test_id,
-                str(binary), library_id, prefs_id]
+                str(binary), *library_ids(library_id, children)]
         profile_meta = bootstrap_profile(home, nonce, args)
         require(pin(home, runner, 0o700) == home_id, 'private HOME changed during initialization')
         require(pin(test_home, runner, 0o700) == test_id and not any(test_home.iterdir()), 'test HOME changed')
         require(pin(library, runner, 0o700) == library_id, 'initial library replaced')
-        require(pin(prefs, runner, 0o500) == prefs_id and not any(prefs.iterdir()), 'initial Preferences changed')
-        if set(library.iterdir()) != {prefs}:
-            print('setup step=library-nonempty', file=sys.stderr)
-            raise RuntimeError('unexpected initial library contents')
+        check_children(library, children, (runner,))
         require(set(home.iterdir()) == {library, home / '.profile'}, 'unexpected initial HOME contents')
         require(not CANCEL and account_matches(record, guid), 'account changed before transfer')
         transferring = True
         safe = False
         try:
-            run(SUDO + ['/usr/sbin/chown', '-h', f'{uid}:20', str(prefs), str(library), str(test_home), str(home)])
+            paths = [library / name for name in children] + [library, test_home, home]
+            run(SUDO + ['/usr/sbin/chown', '-h', f'{uid}:20', *map(str, paths)])
         except subprocess.CalledProcessError as exc:
             safe = exc.returncode > 0
             raise
         safe = True
         # Traversal of the login HOME now belongs to the new account. Verify
         # the held descriptor here and the directory entry in that session.
-        for fd, mode, label in ((library_fd, 0o700, 'library'), (prefs_fd, 0o500, 'prefs')):
+        descriptors = {'library': library_fd}
+        descriptors.update((LIBRARY_CHILDREN[name], fd) for name, (_, fd) in children.items())
+        for label, fd in descriptors.items():
+            mode = LIBRARY_MODES[label]
             transferred = os.fstat(fd)
             if transferred.st_uid != uid:
                 print(f'setup step={label}-owner', file=sys.stderr)
@@ -1080,7 +1108,7 @@ def hosted_run(pins):
             if library_id is not None and home_owner == runner:
                 with cleanup_step('initial-library-rmdir'):
                     require(pin(home, runner, 0o700) == home_id, 'changed initial HOME')
-                    remove_initial_library(library, library_id, runner, uid, prefs_id)
+                    remove_initial_library(library, library_id, runner, uid, children)
             if test_id is not None:
                 with cleanup_step('test-rmdir'):
                     require(pin(test_home, home_owner, 0o700) == test_id, 'changed test HOME')
@@ -1375,6 +1403,13 @@ def diagnostic_self_test(rejected):
     require(not log.getvalue(), 'invalid diagnostic leaked')
 
 
+def synthetic_library(library, owner, pins):
+    library_id, _ = new_directory(library, owner, pins)
+    children = {}
+    create_children(library, owner, pins, children)
+    return library_ids(library_id, children)
+
+
 def home_self_test(rejected):
     from unittest.mock import Mock, patch
 
@@ -1389,9 +1424,7 @@ def home_self_test(rejected):
         metadata.write_bytes(b'0:0')
         metadata.chmod(0o600)
         keys = login / 'Library' / 'Keychains'
-        keys.mkdir(parents=True, mode=0o700)
-        prefs_id, _ = new_directory(login / 'Library' / 'Preferences', owner, pins, 0o500)
-        directory_ids = pin(login / 'Library', owner, 0o700), prefs_id
+        directory_ids = synthetic_library(keys.parent, owner, pins)
         state = login_state(login, owner, login_id, diagnostic, directory_ids)
         require(metadata in state and keys in state and not any(home.iterdir()), 'login state not isolated')
         foreign = keys / 'foreign'
@@ -1460,9 +1493,7 @@ def login_cleanup_self_test(rejected):
             encoding.write_bytes(b'0:0')
             encoding.chmod(0o600)
             directory = login / 'Library' / 'Preferences'
-            library_id, _ = new_directory(directory.parent, owner, pins)
-            prefs_id, _ = new_directory(directory, owner, pins, 0o500)
-            directory_ids = library_id, prefs_id
+            directory_ids = synthetic_library(directory.parent, owner, pins)
             account = (uid, owner, gate[3], login, login_id, home, home_id, 'synthetic', directory_ids, {20})
             foreign = (home if change == 'test' else login) / 'unknown'
             tty = Mock()
@@ -1553,12 +1584,14 @@ def library_self_test(rejected):
         with patch.object(os, 'open', side_effect=RuntimeError('synthetic open failure')):
             rejected(new_directory, prefs, owner, pins, 0o500)
         require(not prefs.exists(), 'partial Preferences left behind')
-        prefs_id, prefs_fd = new_directory(prefs, owner, pins, 0o500)
-        require(stat.S_IMODE(os.fstat(prefs_fd).st_mode) == 0o500, 'wrong pinned mode')
+        children = {}
+        create_children(library, owner, pins, children)
+        directory_ids = library_ids(library_id, children)
+        check_children(library, children, (owner,))
         state = Observation()
 
         def expect(stage):
-            rejected(login_state, home, owner, home_id, state, (library_id, prefs_id))
+            rejected(login_state, home, owner, home_id, state, directory_ids)
             require(state.stage == stage, 'wrong library diagnosis')
             inner = InnerDiagnostic()
             inner.stage = stage
@@ -1573,8 +1606,6 @@ def library_self_test(rejected):
         entries = [(library, 'library')]
         entries.extend((library / name, label) for name, label in LIBRARY_CHILDREN.items())
         for path, label in entries:
-            if path not in (library, prefs):
-                path.mkdir(mode=0o700)
             path.chmod(0o755)
             expect(label + '-mode')
             path.chmod(0o700)
@@ -1590,6 +1621,8 @@ def library_self_test(rejected):
             if path == prefs:
                 path.chmod(0o500)
             expect('library-unknown' if path == library else label + '-nonempty')
+            rejected(remove_initial_library, library, library_id, owner, owner + 1, children)
+            require(all((library / name).exists() for name in children), 'partial removal on foreign entry')
             if path == prefs:
                 path.chmod(0o700)
             require(foreign.read_bytes() == b'keep', 'unknown entry modified')
@@ -1609,23 +1642,20 @@ def library_self_test(rejected):
                 saved.rename(path)
                 if path == prefs:
                     path.chmod(0o500)
-            if path not in (library, prefs):
+            if path != library:
                 path.rmdir()
-        with tempfile.TemporaryDirectory(dir=home.parent) as holding:
-            saved = Path(holding) / 'saved'
-            prefs.chmod(0o700)
-            prefs.rename(saved)
-            expect('prefs-pin')
-            prefs.mkdir(mode=0o500)
-            expect('prefs-pin')
-            rejected(remove_initial_library, library, library_id, owner, owner + 1, prefs_id)
-            prefs.rmdir()
-            saved.rename(prefs)
-            prefs.chmod(0o500)
-        remove_initial_library(library, library_id, owner, owner + 1, prefs_id)
+                expect(label + '-pin')
+                path.mkdir(mode=LIBRARY_MODES[label])
+                expect(label + '-pin')
+                rejected(remove_initial_library, library, library_id, owner, owner + 1, children)
+                require(set(library.iterdir()) == {library / name for name in children}, 'partial removal')
+                path.rmdir()
+                children[path.name] = new_directory(path, owner, pins, LIBRARY_MODES[label])
+                directory_ids = library_ids(library_id, children)
+        remove_initial_library(library, library_id, owner, owner + 1, children)
         library.mkdir(mode=0o700)
         expect('library-pin')
-        rejected(remove_initial_library, library, library_id, owner, owner + 1)
+        rejected(remove_initial_library, library, library_id, owner, owner + 1, children)
         require(library.exists(), 'changed Library removed')
 
 
@@ -1636,22 +1666,54 @@ def transfer_self_test():
     # another user's 0700 ancestor, as on a real cross-user rollback.
     runner, uid = os.getuid(), os.getuid() + 1
     lstat = Path.lstat
-    for transferred in itertools.product((False, True), repeat=4):
+    fstat = os.fstat
+    for stop in LIBRARY_CHILDREN:
+        with tempfile.TemporaryDirectory() as root, ExitStack() as pins:
+            library = Path(root).resolve() / 'Library'
+            library_id, _ = new_directory(library, runner, pins)
+            children = {}
+            original = new_directory
+
+            def fail_at(path, *args):
+                if path.name == stop:
+                    raise OSError('synthetic mkdir failure')
+                return original(path, *args)
+
+            with patch.dict(globals(), new_directory=fail_at):
+                try:
+                    create_children(library, runner, pins, children)
+                except OSError:
+                    require(tuple(children) == tuple(LIBRARY_CHILDREN)[:list(LIBRARY_CHILDREN).index(stop)],
+                            'lost partial initialization')
+                else:
+                    raise AssertionError('missing mkdir failure')
+            remove_initial_library(library, library_id, runner, uid, children)
+            require(not library.exists(), 'partial initialization not removed')
+
+    for transferred in itertools.product((False, True), repeat=3 + len(LIBRARY_CHILDREN)):
         with tempfile.TemporaryDirectory() as root, ExitStack() as pins:
             home = Path(root).resolve() / 'login'
             test = home.with_name('test')
             library = home / 'Library'
-            prefs = library / 'Preferences'
-            paths = home, test, library, prefs
-            ids = [new_directory(path, runner, pins, 0o500 if path == prefs else 0o700)[0] for path in paths]
+            ids = [new_private_home(path, runner, pins) for path in (home, test, library)]
+            children = {}
+            create_children(library, runner, pins, children)
+            paths = [home, test, library] + [library / name for name in children]
             owners = {path: uid if moved else runner for path, moved in zip(paths, transferred)}
+            descriptors = {fd: library / name for name, (_, fd) in children.items()}
+
+            def mapped(info, path):
+                fields = list(info)
+                fields[4] = owners.get(path, runner)
+                return os.stat_result(fields)
 
             def simulated_lstat(path):
                 require(all(owners.get(parent, runner) == runner for parent in path.parents),
                         'inaccessible ancestor')
-                fields = list(lstat(path))
-                fields[4] = owners.get(path, runner)
-                return os.stat_result(fields)
+                return mapped(lstat(path), path)
+
+            def simulated_fstat(fd):
+                return mapped(fstat(fd), descriptors[fd])
 
             def simulated_run(command):
                 prefix = SUDO + ['/usr/sbin/chown', '-h', str(runner)]
@@ -1661,9 +1723,10 @@ def transfer_self_test():
                     require(path in (home, test, library) and owners[path] == uid, 'unexpected transfer target')
                     owners[path] = runner
 
-            with patch.object(Path, 'lstat', simulated_lstat), patch.dict(globals(), run=simulated_run):
+            with patch.object(Path, 'lstat', simulated_lstat), patch.object(os, 'fstat', simulated_fstat), \
+                    patch.dict(globals(), run=simulated_run):
                 rollback_transfer(home, test, ids[0], ids[1], runner, uid)
-                remove_initial_library(library, ids[2], runner, uid, ids[3])
+                remove_initial_library(library, ids[2], runner, uid, children)
             require(not any(home.iterdir()) and not any(test.iterdir()), 'partial transfer not cleaned')
 
 
@@ -1723,7 +1786,7 @@ def self_test():
         rejected(supervised, [sys.executable, '-IB', '-c', 'import time; time.sleep(10)'], 0.1)
     print('self-test: identity, directory, executable, process group, EOF, terminal recovery, '
           '363 receipt cases, authentication, session handshake, separate homes, '
-          '54 login cleanup cases, 16 transfer outcomes, pinned Preferences and diagnostic isolation passed')
+          '54 login cleanup cases, 64 transfer outcomes, pinned login directories and diagnostic isolation passed')
 
 
 if __name__ == '__main__':
