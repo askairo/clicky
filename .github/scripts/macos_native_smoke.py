@@ -1,6 +1,6 @@
 """Hosted macOS only. Never run this script or the test executable as root."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 import ctypes
 import itertools
 import errno
@@ -10,6 +10,8 @@ from pathlib import Path
 import pwd
 import secrets
 import select
+import shlex
+import termios
 import shutil
 import signal
 import stat
@@ -30,6 +32,103 @@ END = 'clicky: process group ended, EOF confirmed, native passed'
 CANCEL = 0
 WRITER_STARTED = False
 NO_WRITER = 'clicky: setup refused before native writer'
+READY = 'clicky: identity verified'
+REFUSED = 'clicky: expected identity refusal'
+PHASES = ('--zero', '--nonzero', '--refuse', '--inside')
+EXPECTED = ('zero=0:ready', 'nonzero=37:ready', 'refuse=1:refused', 'inside=0:complete')
+PREFIX = 'CLICKY8:'
+PREFLIGHT = 'PREFLIGHT8:'
+
+
+# Observation only. Neither receipt parser nor the preflight gate consumes these
+# fields. No exception text, raw process output or supplied labels cross the PTY.
+INNER_STAGES = ('unknown', 'account', 'identity', 'probe', 'setup', 'writer',
+                'native-exit', 'crud-proof', 'cleanup', 'complete')
+SUPERVISOR_STAGES = ('account', 'profile', 'audit', 'preflight', 'launch', 'receipt', 'sequence', 'complete')
+FAULTS = ('none', 'unknown', 'cancelled', 'check', 'timeout', 'os-error', 'subprocess', 'invalid-output', 'unexpected')
+CLEANUPS = ('unknown', 'not-started', 'withheld', 'failed', 'removed')
+MISSING = ('unknown', '-', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown')
+
+
+def fault(exc):
+    for kind, label in ((subprocess.TimeoutExpired, 'timeout'), (TimeoutError, 'timeout'),
+                        (OSError, 'os-error'), (subprocess.SubprocessError, 'subprocess'),
+                        (RuntimeError, 'check'), (ValueError, 'invalid-output')):
+        if isinstance(exc, kind):
+            return label
+    return 'unexpected'
+
+
+def exit_field(value):
+    return str(value) if type(value) is int and -127 <= value <= 255 else '-'
+
+
+def valid_exit(value):
+    return value == '-' or (len(value) <= 4 and value.lstrip('-').isdigit()
+                            and value.count('-') <= 1 and value.isascii() and exit_field(int(value)) == value)
+
+
+def parse_detail(data):
+    if len(data) > 96 or not data.isascii():
+        return MISSING
+    parts = data.decode('ascii').split('|')
+    if (len(parts) == 7 and parts[0] in INNER_STAGES and valid_exit(parts[1])
+            and parts[2] in FAULTS and parts[3] in CLEANUPS
+            and parts[4] in ('unknown', 'absent', 'live', 'failed')
+            and parts[5] in ('unknown', 'confirmed', 'missing', 'failed')
+            and parts[6] in ('unknown', 'ok', 'limit', 'failed')):
+        return tuple(parts)
+    return MISSING
+
+
+class InnerDiagnostic:
+    def __init__(self):
+        self.stage = 'account'
+        self.native_exit = '-'
+        self.first = 'none'
+        self.cleanup = 'not-started'
+        self.group = self.eof = self.output = 'unknown'
+
+    def observe_exit(self, code):
+        if code is not None and self.native_exit == '-':
+            self.native_exit = exit_field(code)
+            if code and self.first == 'none':
+                self.stage, self.first = 'native-exit', 'check'
+
+    def encode(self):
+        return '|'.join((self.stage, self.native_exit, self.first, self.cleanup,
+                         self.group, self.eof, self.output)).encode('ascii')
+
+
+class Observation:
+    def __init__(self):
+        self.phase = 'session'
+        self.stage = 'account'
+        self.code = None
+        self.detail = MISSING
+        self.error = 'none'
+
+    def frame(self, nonce):
+        return '|'.join(('DIAG8', nonce, self.phase, exit_field(self.code), *self.detail, self.stage, self.error))
+
+
+def display_diagnostic(data, nonce):
+    # At most one short, exact, run-bound record. Never log even a prefix of
+    # malformed input. Records are advisory even if the wrapper exited zero.
+    prefix = b'DIAG8|'
+    frames = [line for line in data.splitlines() if line.startswith(prefix)]
+    if len(frames) != 1 or len(frames[0]) > 192 or not frames[0].isascii():
+        return
+    parts = frames[0].decode('ascii').split('|')
+    if (len(parts) != 13 or parts[1] != nonce or parts[2] not in ('session', 'zero', 'nonzero', 'refuse', 'inside')
+            or not valid_exit(parts[3]) or parts[-2] not in SUPERVISOR_STAGES or parts[-1] not in FAULTS):
+        return
+    detail = parse_detail('|'.join(parts[4:-2]).encode('ascii'))
+    if detail != tuple(parts[4:-2]):
+        return
+    print(f'diagnostic phase={parts[2]} inner_exit={parts[3]} stage={detail[0]} native_exit={detail[1]} '
+          f'first={detail[2]} cleanup={detail[3]} group={detail[4]} eof={detail[5]} '
+          f'output={detail[6]} supervisor={parts[-2]} error={parts[-1]}', flush=True)
 
 
 def require(condition, message):
@@ -50,13 +149,17 @@ def audit():
     return info[0], info[9]
 
 
-def identity(uid, runner, runner_audit, current, real, effective, groups):
+def audit_identity(uid, runner, runner_audit, current):
     auid, session = current
-    require(100000 <= uid < 1000000 and real == effective == auid == uid
+    require(100000 <= uid < 1000000 and auid == uid
             and runner > 0 and uid not in (runner, runner_audit[0])
-            and session not in (0, 0xffffffff, runner_audit[1])
-            and runner_audit[1] not in (0, 0xffffffff)
-            and not {0, 80}.intersection(groups), 'unverified login identity')
+            and 0 < session < 0xffffffff and session != runner_audit[1]
+            and runner_audit[1] not in (0, 0xffffffff), 'unverified audit identity')
+
+
+def identity(uid, runner, runner_audit, current, real, effective, groups):
+    audit_identity(uid, runner, runner_audit, current)
+    require(real == effective == uid and not {0, 80}.intersection(groups), 'unverified login identity')
 
 
 def pin(path, uid, mode):
@@ -69,7 +172,7 @@ def pin(path, uid, mode):
 
 def run(args):
     return subprocess.run(args, env=CLEAN, cwd='/', stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, text=True, timeout=15, check=True).stdout.strip()
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=15, check=True).stdout.strip()
 
 
 def require_success(output):
@@ -79,7 +182,8 @@ def require_success(output):
             'missing exact native test success or CRUD receipt')
 
 
-def supervised(args, timeout=90, *, log_output=False):
+def supervised(args, timeout=90, *, detail=None):
+    detail = detail or InnerDiagnostic()
     # Only the unprivileged new user can launch this writer. Require both its
     # process group and every holder of the inherited pipe to be gone.
     reader, writer = os.pipe()
@@ -91,64 +195,107 @@ def supervised(args, timeout=90, *, log_output=False):
             os.close(writer)
         deadline = time.monotonic() + timeout
         try:
-            while child.poll() is None:
-                require(not CANCEL and time.monotonic() < deadline, 'native writer cancelled or timed out')
+            while True:
+                code = child.poll()
+                detail.observe_exit(code)
+                if code is not None:
+                    break
+                if CANCEL or time.monotonic() >= deadline:
+                    detail.first = 'cancelled' if CANCEL else 'timeout'
+                    raise RuntimeError('native writer cancelled or timed out')
                 time.sleep(0.05)
+        except Exception as exc:
+            if detail.first == 'none':
+                detail.first = fault(exc)
+            raise
         finally:
-            with cleanup_evidence('native process group recovery'):
-                try:
-                    os.killpg(child.pid, 0)
-                except ProcessLookupError:
-                    pass
-                else:
-                    for sig in (signal.SIGTERM, signal.SIGKILL):
-                        # Reap before probing again. Darwin can return EPERM for
-                        # a group containing only an unreaped zombie.
-                        child.poll()
-                        try:
-                            os.killpg(child.pid, sig)
-                        except ProcessLookupError:
-                            break
-                        try:
-                            child.wait(timeout=0.5)
-                        except subprocess.TimeoutExpired:
-                            continue
-                    child.wait(timeout=3)
-                    raise RuntimeError('unexpected live native process group; cleanup withheld')
-        require(select.select([lifetime], [], [], 3)[0] and lifetime.read(1) == b'',
-                'native writer EOF not confirmed')
+            try:
+                with cleanup_evidence('native process group recovery'):
+                    detail.group = 'failed'
+                    try:
+                        os.killpg(child.pid, 0)
+                    except ProcessLookupError:
+                        detail.group = 'absent'
+                    else:
+                        for sig in (signal.SIGTERM, signal.SIGKILL):
+                            # Reap before probing again. Darwin can return EPERM for
+                            # a group containing only an unreaped zombie.
+                            detail.observe_exit(child.poll())
+                            try:
+                                os.killpg(child.pid, sig)
+                            except ProcessLookupError:
+                                break
+                            try:
+                                detail.observe_exit(child.wait(timeout=0.5))
+                            except subprocess.TimeoutExpired:
+                                continue
+                        detail.observe_exit(child.wait(timeout=3))
+                        detail.group = 'live'
+                        raise RuntimeError('unexpected live native process group; cleanup withheld')
+            finally:
+                # An EOF is independent evidence, even when recovery failed.
+                # Never let a secondary failure replace a pending exception.
+                with cleanup_evidence('native writer EOF'):
+                    detail.eof = 'failed'
+                    if not select.select([lifetime], [], [], 3)[0] or lifetime.read(1) != b'':
+                        detail.eof = 'missing'
+                        raise RuntimeError('native writer EOF not confirmed')
+                    detail.eof = 'confirmed'
+        detail.output = 'failed'
         output.seek(0)
-        text = output.read(65537).decode('utf-8', errors='replace')
-        require(len(text) < 65537, 'excessive test output')
-        if log_output:
-            for line in text.splitlines():
-                if line.startswith(('native credential ', 'test result:', 'test ', 'fixture ')):
-                    print('native |', line, flush=True)
-        return child.returncode, text
+        raw = output.read(65537)
+        if len(raw) > 65536:
+            detail.output = 'limit'
+            raise RuntimeError('excessive test output')
+        detail.output = 'ok'
+        return child.returncode, raw.decode('utf-8', errors='replace')
 
 
-def inside():
-    global WRITER_STARTED
+def check_account(args):
     require(sys.platform == 'darwin' and os.environ.get('CLICKY_TRUSTED_PR') == 'true'
             and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
             and os.environ.get('GITHUB_ACTIONS') == 'true' and not CANCEL, 'untrusted login')
-    uid, runner, auid, session = map(int, sys.argv[2:6])
-    name, home_id, executable = sys.argv[6:]
+    uid, runner, auid, session = map(int, args[:4])
+    name, home_id, executable = args[4:]
     home = Path(os.environ['HOME'])
     require(home.parent.parent == Path('/private/tmp') and home.parent.name.startswith('clicky-session.')
             and home.name == 'clicky-native-home.' + name and Path(executable).parent == home.parent
             and Path(executable).name.startswith('native_credential_smoke-'), 'invalid staging paths')
-    current = audit()
-    print(f'login ruid={os.getuid()} euid={os.geteuid()} audit={current} runner={runner} runner_audit={(auid, session)}', flush=True)
-    identity(uid, runner, (auid, session), current, os.getuid(), os.geteuid(),
-             {*os.getgroups(), os.getgid(), os.getegid()})
+    groups = {*os.getgroups(), os.getgid(), os.getegid()}
+    require(100000 <= uid < 1000000 and uid == os.getuid() == os.geteuid() and uid != runner
+            and not {0, 80}.intersection(groups), 'wrong account for supervision')
     account = pwd.getpwuid(uid)
     require(os.isatty(0) and account.pw_name == name and account.pw_gid == 20
             and account.pw_dir == str(home) and Path.cwd() == home
             and run(['/usr/bin/dsmemberutil', 'checkmembership', '-U', name, '-G', 'admin'])
             == 'user is not a member of the group', 'login account, terminal or membership mismatch')
-    require(pin(home, uid, 0o700) == home_id and not any(home.iterdir()), 'reused HOME')
-    print('login: private HOME empty, nonadmin=true', flush=True)
+    require(pin(home, uid, 0o700) == home_id, 'unexpected HOME')
+    return uid, runner, (auid, session), home, home_id, executable, groups
+
+
+def inside(detail):
+    global WRITER_STARTED
+    mode = sys.argv[1]
+    uid, runner, baseline, home, home_id, executable, groups = check_account(sys.argv[4:])
+    detail.stage = 'identity'
+    current = audit()
+    require(current == tuple(map(int, sys.argv[2:4])), 'audit session changed')
+    identity(uid, runner, baseline, current, os.getuid(), os.geteuid(), groups)
+    require(not any(home.iterdir()), 'reused HOME')
+    detail.stage = 'probe'
+    if mode in ('--zero', '--nonzero'):
+        print(READY, flush=True)
+        raise SystemExit(0 if mode == '--zero' else 37)
+    if mode == '--refuse':
+        try:
+            identity(uid, uid, baseline, current, os.getuid(), os.geteuid(), groups)
+        except RuntimeError:
+            print(REFUSED, flush=True)
+            raise
+        raise RuntimeError('identity gate accepted runner UID')
+    require(mode == '--inside', 'unexpected writer mode')
+    detail.stage = 'setup'
+    session = baseline[1]
     os.umask(0o077)
     library = home / 'Library'
     keys = library / 'Keychains'
@@ -169,21 +316,32 @@ def inside():
         require(not CANCEL, 'cancelled before native test')
         safe = False
         WRITER_STARTED = True
+        detail.stage, detail.cleanup = 'writer', 'withheld'
         code, text = supervised([executable, '--exact', CASE, '--nocapture', '--test-threads=1', '--color', 'never'],
-                                log_output=True)
+                                detail=detail)
+        detail.stage = 'native-exit'
         safe = True
         require(code == 0 and not CANCEL, 'native test failed')
+        detail.stage = 'crud-proof'
         require_success(text)
     finally:
+        primary = sys.exc_info()[1]
+        if primary is not None and detail.first == 'none':
+            detail.first = fault(primary)
         with cleanup_evidence('private directory cleanup'):
             if safe:
+                if primary is None:
+                    detail.stage = 'cleanup'
+                detail.cleanup = 'failed'
                 require(pin(home, uid, 0o700) == home_id, 'HOME changed')
                 for path, expected in reversed(list(dirs.items())):
                     require(pin(path, uid, 0o700) == expected, 'fixture directory changed')
                     path.rmdir()
                 require(not any(home.iterdir()), 'unexpected HOME contents')
+                detail.cleanup = 'removed'
                 if WRITER_STARTED:
                     print(EMPTY, flush=True)
+    detail.stage = 'complete'
     print(END, flush=True)
 
 
@@ -194,13 +352,18 @@ def cleanup_evidence(stage):
     try:
         yield
     except Exception as exc:
-        print(f'{stage} failed: {exc}', file=sys.stderr, flush=True)
+        print(f'{stage} failed: {fault(exc)}', file=sys.stderr, flush=True)
         if original is None:
             raise
 
 
 class Terminal:
-    def __init__(self, pid, master):
+    def __init__(self, pid, master, prompts=(), secret=None, gate=None):
+        self.gate = gate
+        self.permitted = False
+        self.prompts = list(prompts)
+        self.secret = secret
+        self.prompt_start = 0
         self.pid = pid
         self.master = master
         self.status = None
@@ -227,6 +390,36 @@ class Terminal:
             if not discard:
                 self.data.extend(chunk)
                 require(len(self.data) < 131072, 'excessive login output')
+                if self.secret:
+                    self.answer()
+
+    def answer(self):
+        # No raw terminal bytes are ever logged. Only answer the expected
+        # prompt, once, while the system utility itself has disabled echo.
+        require(self.secret not in self.data, 'unexpected terminal echo')
+        if self.gate and PREFLIGHT.encode() in self.data:
+            require(not self.prompts, 'missing normal authentication')
+            if self.data.endswith(b'\n'):
+                lines = self.data.decode('ascii', errors='replace').splitlines()
+                requests = [line for line in lines if PREFLIGHT in line]
+                require(len(requests) == 1, 'duplicate preflight')
+                if not self.permitted:
+                    require(not self.eof and self.status is None and not CANCEL and not any(PREFIX in line for line in lines),
+                            'late preflight')
+                    response = permission(requests[0], *self.gate)
+                    require(os.write(self.master, response) == len(response), 'short preflight reply')
+                    self.permitted = True
+            return
+        if not self.prompts or not self.data:
+            return
+        pending = self.data[self.prompt_start:].strip().splitlines()
+        if not pending or pending[-1].strip().lower() != self.prompts[0]:
+            return
+        require(not self.eof and self.status is None and not CANCEL
+                and not termios.tcgetattr(self.master)[3] & termios.ECHO, 'unsafe terminal prompt')
+        require(os.write(self.master, self.secret + b'\n') == len(self.secret) + 1, 'short terminal input')
+        self.prompts.pop(0)
+        self.prompt_start = len(self.data)
 
     def complete(self):
         return self.status is not None and self.eof
@@ -255,7 +448,7 @@ class Terminal:
                 try:
                     self.poll(discard=True)
                 except OSError as exc:
-                    print(f'login recovery poll failed: {exc}', file=sys.stderr)
+                    print(f'login recovery poll failed: {fault(exc)}', file=sys.stderr)
                     time.sleep(0.1)
         require(self.complete(), 'login termination or terminal EOF unconfirmed')
 
@@ -267,22 +460,28 @@ class Terminal:
                 require(time.monotonic() < deadline, 'login timed out')
                 self.poll()
             require(not CANCEL, 'login cancelled')
-            lines = self.data.decode('utf8', errors='replace').splitlines()
-            for line in lines:
-                print('login |', line)
-            return self.status, lines
+            require(not self.prompts, 'authentication prompt sequence incomplete')
+            require(not self.gate or self.permitted or PREFLIGHT.encode() not in self.data,
+                    'preflight was never authorized')
+            return self.status, self.data.decode('utf8', errors='replace').splitlines()
         except BaseException:
             with cleanup_evidence('bounded login recovery'):
                 self.stop()
             print('native writer receipt unavailable; VM disposal required', file=sys.stderr)
             raise
         finally:
-            print(f'login waitpid={self.status} terminal_eof={self.eof}', flush=True)
+            if self.gate:
+                try:
+                    display_diagnostic(self.data, self.gate[0])
+                except OSError:
+                    pass
+            stage = 'account initialization' if self.secret and not self.gate else 'login'
+            print(f'{stage} waitpid={self.status} terminal_eof={self.eof}', flush=True)
             with cleanup_evidence('close terminal'):
                 os.close(self.master)
 
 
-def login(args):
+def terminal_command(args, prompts, secret, timeout, gate=None):
     # forkpty gives login a controlling terminal with no network listener.
     pid, master = os.forkpty()
     if pid == 0:
@@ -291,7 +490,7 @@ def login(args):
             os.execve(args[0], args, CLEAN)
         finally:
             os._exit(127)
-    return Terminal(pid, master).collect()
+    return Terminal(pid, master, prompts, secret, gate).collect(timeout)
 
 
 def receipts(status, lines):
@@ -301,6 +500,167 @@ def receipts(status, lines):
     success = status == 0 and markers == [EMPTY, END]
     refused = status is not None and status != 0 and markers in ([EMPTY], [NO_WRITER])
     return success or refused, success
+
+
+def permission(line, nonce, uid, runner, baseline):
+    parts = line.split(':', 5)
+    require(len(parts) == 6 and parts[:3] == [PREFLIGHT[:-1], nonce, str(uid)]
+            and parts[3] == str(uid) and parts[4].isdecimal() and len(parts[4]) <= 10
+            and parts[5] == ','.join(EXPECTED[:-1]), 'invalid preflight')
+    audit_identity(uid, runner, baseline, (int(parts[3]), int(parts[4])))
+    return f'proceed-{nonce}\n'.encode('ascii')
+
+
+def inner_main():
+    detail = InnerDiagnostic()
+    try:
+        # Reserve stderr for one bounded record. Never send traceback, path,
+        # exception data, or native text to the supervisor.
+        with open(os.devnull, 'w') as sink, redirect_stderr(sink):
+            inside(detail)
+    except Exception as exc:
+        if detail.first == 'none':
+            detail.first = fault(exc)
+        if not WRITER_STARTED:
+            print(NO_WRITER, flush=True)
+        raise SystemExit(1) from None
+    finally:
+        try:
+            os.write(2, detail.encode())
+        except OSError:
+            pass  # Telemetry cannot change the process exit or writer receipt.
+
+
+def observe_child(command, timeout, launch, observation):
+    # Keep the diagnostic channel separate from stdout. Never buffer an
+    # arbitrary stderr stream, wait for inherited writers or parse free text.
+    reader, writer = os.pipe()
+    try:
+        try:
+            os.set_blocking(reader, False)
+            os.set_blocking(writer, False)
+            result = launch(command, stdout=subprocess.PIPE, stderr=writer, timeout=timeout, check=False)
+            observation.code = result.returncode
+        finally:
+            os.close(writer)
+        try:
+            observation.detail = parse_detail(os.read(reader, 97))
+        except OSError:
+            observation.detail = MISSING
+        return result
+    finally:
+        os.close(reader)
+
+
+def supervise(args, current, launch, authorize, observation=None):
+    # The inner process never receives the run nonce. Its stderr and stdout
+    # are private pipes, not the PTY control channel. Use observed exit codes.
+    observation = observation or Observation()
+    outcomes = []
+    for mode, expected in zip(PHASES, EXPECTED):
+        observation.phase, observation.stage = mode[2:], 'audit'
+        observation.code, observation.detail = None, MISSING
+        require(not CANCEL and audit() == current, 'supervisor audit session changed')
+        if mode == '--inside':
+            require(tuple(outcomes) == EXPECTED[:-1], 'unverified preflight')
+            observation.stage = 'preflight'
+            authorize(','.join(outcomes))
+            observation.stage = 'audit'
+            require(not CANCEL and audit() == current, 'session changed after preflight')
+        observation.stage = 'launch'
+        result = observe_child([sys.executable, '-IB', __file__, mode, *map(str, current), *args],
+                               115 if mode == '--inside' else 20, launch, observation)
+        observation.stage = 'receipt'
+        require(not CANCEL and audit() == current and len(result.stdout) < 4096,
+                'unconfirmed inner process')
+        lines = result.stdout.decode('ascii', errors='replace').splitlines()
+        code = result.returncode
+        if lines == [READY] and mode in ('--zero', '--nonzero'):
+            label = 'ready'
+        elif lines == [REFUSED, NO_WRITER] and mode == '--refuse' and code == 1:
+            label = 'refused'
+        elif lines == [NO_WRITER] and code == 1:
+            label = 'no-writer'
+        elif mode == '--inside' and lines in ([EMPTY], [EMPTY, END]):
+            safe, success = receipts(code, lines)
+            require(safe and code in (0, 1), 'incomplete writer receipt')
+            label = 'complete' if success else 'empty'
+        else:
+            raise RuntimeError('missing or conflicting inner receipt')
+        observed = f'{mode[2:]}={code}:{label}'
+        outcomes.append(observed)
+        if observed != expected:
+            observation.stage = 'sequence'
+            break
+        observation.stage = 'complete'
+    return ','.join(outcomes)
+
+
+def session_main():
+    observation = Observation()
+    nonce, profile_id, *args = sys.argv[2:]
+    try:
+        run_session(nonce, profile_id, args, observation)
+    except Exception as exc:
+        observation.error = fault(exc)
+        raise SystemExit(1) from None
+    finally:
+        # Independent of the preflight and final control frames, including
+        # when the supervisor fails before any receipt can be emitted.
+        try:
+            print('\n' + observation.frame(nonce), flush=True)
+        except OSError:
+            pass
+
+
+def run_session(nonce, profile_id, args, observation):
+    uid, runner, _, home, _, _, _ = check_account(args)
+    observation.stage = 'profile'
+    profile = home / '.profile'
+    info = profile.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == runner and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == 0o444 and f'{info.st_dev}:{info.st_ino}' == profile_id,
+            'unexpected login profile')
+    profile.unlink()
+    observation.stage = 'audit'
+    current = audit()
+    def authorize(trace):
+        print(f'\n{PREFLIGHT}{nonce}:{uid}:{current[0]}:{current[1]}:{trace}', flush=True)
+        require(select.select([sys.stdin], [], [], 10)[0]
+                and sys.stdin.buffer.readline(128) == f'proceed-{nonce}\n'.encode('ascii'),
+                'runner did not confirm preflight')
+
+    outcomes = supervise(args, current, subprocess.run, authorize, observation)
+    print(f'\n{PREFIX}{nonce}:{uid}:{current[0]}:{current[1]}:{outcomes}', flush=True)
+
+
+def session_result(status, lines, nonce, uid, runner, baseline):
+    # collect() has already confirmed waitpid and PTY EOF. PAM may return 0
+    # after a failing child, so it can veto success but never establish it.
+    frames = [line for line in lines if PREFIX in line]
+    require(status == 0 and len(frames) == 1 and frames[0].startswith(f'{PREFIX}{nonce}:{uid}:'),
+            'unconfirmed login wrapper or run binding')
+    try:
+        _, _, _, auid, session, trace = frames[0].split(':', 5)
+    except ValueError:
+        raise RuntimeError('malformed run receipt') from None
+    require(all(v.isascii() and v.isdecimal() and len(v) <= 10 for v in (auid, session)),
+            'invalid audit receipt')
+    current = int(auid), int(session)
+    steps = tuple(trace.split(','))
+    records = [line for line in lines if PREFIX in line or PREFLIGHT in line]
+    preflight = f'{PREFLIGHT}{nonce}:{uid}:{auid}:{session}:' + ','.join(EXPECTED[:-1])
+    require(records == ([preflight, frames[0]] if len(steps) == 4 else [frames[0]]),
+            'missing or conflicting preflight')
+    success = steps == EXPECTED
+    refused = any(steps == EXPECTED[:i] + (f'{mode[2:]}=1:no-writer',)
+                  for i, mode in enumerate(PHASES))
+    failed_clean = steps == EXPECTED[:-1] + ('inside=1:empty',)
+    require(success or refused or failed_clean, 'invalid session sequence')
+    if steps != ('zero=1:no-writer',):
+        audit_identity(uid, runner, baseline, current)
+    print(f'login uid={uid} audit={current} runner={runner} runner_audit={baseline} inner={trace}', flush=True)
+    return True, success
 
 
 def artifact(records):
@@ -316,6 +676,46 @@ def account_matches(record, guid):
     return run(DSCL + ['-read', record, 'GeneratedUID']) == 'GeneratedUID: ' + guid
 
 
+def bootstrap_profile(home, nonce, args):
+    # login without -f only starts the account's configured login shell. No
+    # commands are typed into that shell or installed in a system profile.
+    profile = home / '.profile'
+    with profile.open('x', encoding='ascii') as output:
+        meta = os.fstat(output.fileno())
+        command = ['/usr/bin/env', '-i', 'HOME=' + str(home), 'PATH=' + CLEAN['PATH'], 'LC_ALL=C',
+                   'GITHUB_ACTIONS=true', 'RUNNER_ENVIRONMENT=github-hosted', 'CLICKY_TRUSTED_PR=true',
+                   '/usr/bin/python3', '-IB', str(home.parent / 'session.py'), '--session', nonce,
+                   f'{meta.st_dev}:{meta.st_ino}', *args]
+        uid = int(args[0])
+        output.write('set +x\nunset HISTFILE\n')
+        output.write(f'test "$(/usr/bin/id -ru)" = {uid} && test "$(/usr/bin/id -u)" = {uid} || exit 1\n')
+        output.write('exec ' + shlex.join(command) + '\nexit 1\n')
+        os.fchmod(output.fileno(), 0o444)
+    return meta
+
+
+def authenticate(name, uid, record, guid, home, home_id, gate):
+    def fresh_account():
+        account = pwd.getpwnam(name)
+        require(not CANCEL and record == '/Users/' + name and account_matches(record, guid)
+                and account.pw_uid == uid and pwd.getpwuid(uid).pw_name == name
+                and account.pw_dir == str(home) and account.pw_gid == 20 and account.pw_shell == '/bin/sh'
+                and pin(home, uid, 0o700) == home_id, 'new account binding lost')
+
+    fresh_account()
+    secret = bytearray(b'Aa7!' + secrets.token_hex(28).encode('ascii'))
+    try:
+        status, _ = terminal_command(SUDO + ['/usr/bin/passwd', '-i', 'opendirectory', '-l', '/Local/Default', name],
+                                     (b'new password:', b'retype new password:'), secret, 30)
+        require(status == 0, 'synthetic account initialization failed')
+        fresh_account()
+        # Normal local authentication, with no sudo, preauthentication flag,
+        # program argument, inherited runner environment or network listener.
+        return terminal_command(['/usr/bin/login', '-q', name], (b'password:',), secret, 210, gate)
+    finally:
+        secret[:] = bytes(len(secret))
+
+
 def hosted():
     runner = os.getuid()
     require(sys.platform == 'darwin' and runner == os.geteuid() != 0 and not CANCEL
@@ -329,7 +729,8 @@ def hosted():
     require(runner_audit[1] not in (0, 0xffffffff), 'missing runner audit session')
     build = subprocess.run(['cargo', 'test', '--locked', '--no-run', '--test', 'native_credential_smoke',
                             '--message-format=json'], check=True, stdout=subprocess.PIPE, text=True,
-                           timeout=300, env={**os.environ, 'CLICKY_NATIVE_CREDENTIAL_SMOKE': '0'})
+                           stderr=subprocess.DEVNULL, timeout=300,
+                           env={**os.environ, 'CLICKY_NATIVE_CREDENTIAL_SMOKE': '0'})
     source = artifact(map(json.loads, build.stdout.splitlines()))
     require(stat.S_ISREG(source.lstat().st_mode) and source.stat().st_uid == runner,
             'unexpected test artifact')
@@ -351,6 +752,7 @@ def hosted():
     script, binary = stage / 'session.py', stage / source.name
     created = False
     home_owner = runner
+    profile_meta = None
     safe = True
     stage_mode = 0o700
     stage_id = pin(stage, runner, stage_mode)
@@ -375,19 +777,22 @@ def hosted():
         require(account.pw_uid == uid and account.pw_gid == 20 and account.pw_dir == str(home)
                 and pwd.getpwuid(uid).pw_name == name and pin(home, runner, 0o700) == home_id,
                 'unverified account setup')
+        nonce = secrets.token_hex(24)
+        args = [str(uid), str(runner), *map(str, runner_audit), name, home_id, str(binary)]
+        require(not any(home.iterdir()), 'unexpected new HOME contents')
+        profile_meta = bootstrap_profile(home, nonce, args)
+        require(pin(home, runner, 0o700) == home_id, 'private HOME changed during initialization')
         run(SUDO + ['/usr/sbin/chown', '-h', f'{uid}:20', str(home)])
         home_owner = uid
         require(not CANCEL and pin(home, uid, 0o700) == home_id, 'unexpected HOME ownership')
-        args = SUDO + ['/usr/bin/login', '-fq', name, '/usr/bin/env', '-i',
-                       'HOME=' + str(home), 'PATH=' + CLEAN['PATH'], 'LC_ALL=C',
-                       'GITHUB_ACTIONS=true', 'RUNNER_ENVIRONMENT=github-hosted', 'CLICKY_TRUSTED_PR=true',
-                       '/bin/sh', '-c', 'test "$(/usr/bin/id -ru)" = "$1" && '
-                       'test "$(/usr/bin/id -u)" = "$1" && exec /usr/bin/python3 -IB "$2" --inside "$1" "$3" "$4" "$5" "$6" "$7" "$8"',
-                       'guard', str(uid), str(script), str(runner), *map(str, runner_audit),
-                       name, home_id, str(binary)]
         safe = False
-        status, lines = login(args)
-        safe, success = receipts(status, lines)
+        gate = (nonce, uid, runner, runner_audit)
+        status, lines = authenticate(name, uid, record, guid, home, home_id, gate)
+        try:
+            safe, success = session_result(status, lines, nonce, uid, runner, runner_audit)
+        except Exception:
+            print('login wrapper or session receipt rejected; removal withheld', file=sys.stderr)
+            raise
         print(f'writer receipt permits removal={safe} native_success={success}', flush=True)
         require(success, 'login failed or incomplete native receipt')
     finally:
@@ -405,6 +810,10 @@ def hosted():
                 require(name not in run(DSCL + ['-list', '/Users']).splitlines(), 'account still present')
             if home.exists():
                 require(pin(home, runner, 0o700) == home_id, 'unexpected HOME')
+                if profile_meta is not None:
+                    profile = home / '.profile'
+                    require(os.path.samestat(profile.lstat(), profile_meta), 'changed bootstrap profile')
+                    profile.unlink()
                 home.rmdir()
             for path in (script, binary):
                 path.unlink(missing_ok=True)
@@ -477,6 +886,201 @@ def terminal_self_test():
                     'missing recovery evidence')
 
 
+def session_self_test(rejected):
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+
+    gate = ('sample-id', 123456, 501, (501, 300))
+    tag = 'sample-id:123456:123456:301:'
+    pre = PREFLIGHT + tag + ','.join(EXPECTED[:-1])
+    final = PREFIX + tag + ','.join(EXPECTED)
+    require(permission(pre, *gate) == b'proceed-sample-id\n', 'preflight reply')
+    for bad in (pre.replace('301', '300'), pre.replace('37', '0'), pre.replace('sample-id', 'other')):
+        rejected(permission, bad, *gate)
+    with redirect_stdout(StringIO()):
+        require(session_result(0, [pre, final], *gate) == (True, True), 'successful session lost')
+        refused = PREFIX + 'sample-id:123456:501:300:zero=1:no-writer'
+        require(session_result(0, [refused], *gate) == (True, False), 'PAM zero hid refusal')
+        require(session_result(0, [pre, final.replace('0:complete', '1:empty')], *gate) == (True, False),
+                'inner failure hidden')
+        for lines in ([], [final], [final, pre], [pre, pre, final], [pre, final, final],
+                      [pre, final.replace('sample-id', 'old')], [pre, final.replace('301', '302')],
+                      [pre, final.replace('37', '0')], [pre, final.replace('0:complete', '1:complete')]):
+            rejected(session_result, 0, lines, *gate)
+        rejected(session_result, 256, [pre, final], *gate)
+
+    # Inject all terminal I/O. The test never opens a PTY or invokes login.
+    with patch.object(termios, 'tcgetattr', return_value=[0, 0, 0, termios.ECHO]) as attributes, \
+            patch.object(os, 'write', side_effect=lambda fd, data: len(data)) as write:
+        fake = Terminal(None, None, (b'password:',), bytearray(b'synthetic-only'), gate)
+        fake.data.extend(b'Password: ')
+        rejected(fake.answer)
+        blocked = Terminal(None, None, (b'password:',), bytearray(b'synthetic-only'), gate)
+        blocked.data.extend((pre + '\n').encode())
+        rejected(blocked.answer)
+        write.assert_not_called()
+        attributes.return_value[3] = 0
+        fake.answer()
+        fake.answer()
+        require(write.call_count == 1, 'repeated authentication input')
+        fake.data.extend(('\n' + pre + '\n').encode())
+        fake.answer()
+        require(fake.permitted and write.call_count == 2, 'missing preflight handshake')
+        fake.data.extend(fake.secret)
+        rejected(fake.answer)
+
+    samples = [(0, [READY]), (37, [READY]), (1, [REFUSED, NO_WRITER]), (0, [EMPTY, END])]
+    current = (123456, 301)
+    for fault in (None, 0, 1, 2, 3):
+        calls = []
+        def launch(args, **kwargs):
+            index = len(calls)
+            calls.append(args[3])
+            code, lines = samples[index]
+            if index == fault:
+                lines = lines + [END]
+            return subprocess.CompletedProcess(args, code, ('\n'.join(lines) + '\n').encode(), final.encode())
+        with patch.dict(globals(), audit=lambda: current):
+            if fault is None:
+                require(supervise([], current, launch, lambda _: None) == ','.join(EXPECTED), 'bad inner results')
+            else:
+                rejected(supervise, [], current, launch, lambda _: None)
+        require(tuple(calls) == PHASES[:4 if fault is None else fault + 1], 'continued after failure')
+
+
+def diagnostic_self_test(rejected):
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import Mock, patch
+
+    nonce = 'd' * 48
+    sentinel = '/private/untrusted/DO-NOT-LOG'
+    current = (123456, 301)
+    cases = {
+        'native': ('removed', 'absent', 'confirmed', 'ok'),
+        'dual': ('failed', 'absent', 'confirmed', 'ok'),
+        'eof': ('withheld', 'absent', 'missing', 'unknown'),
+        'group': ('withheld', 'failed', 'confirmed', 'unknown'),
+        'limit': ('withheld', 'absent', 'confirmed', 'limit'),
+        'cancel-wait': ('withheld', 'failed', 'confirmed', 'unknown'),
+        'cancel': ('withheld', 'failed', 'missing', 'unknown'),
+    }
+    for case, effects in cases.items():
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            account = (current[0], 501, (501, 300), home, 'pin', 'synthetic', {20})
+            # Exercise the real supervisor, including the anonymous pipe and
+            # output cap. No process or signal may escape the synthetic setup.
+            fake_os = Mock(wraps=os, environ={}, devnull=os.devnull, write=Mock(), umask=Mock())
+            fake_os.getuid.return_value = fake_os.geteuid.return_value = current[0]
+            def killpg(_pid, sig):
+                if case not in ('group', 'cancel', 'cancel-wait'):
+                    raise ProcessLookupError()
+                if sig and not (case == 'cancel-wait' and sig == signal.SIGTERM):
+                    raise PermissionError(sentinel)
+
+            fake_os.killpg = killpg
+            output = StringIO()
+
+            def fake_pin(path, *_):
+                if case == 'dual' and path == home:
+                    raise OSError(sentinel)
+                return 'pin'
+
+            def poll():
+                if case.startswith('cancel'):
+                    cancel(signal.SIGTERM, None)
+                    return None
+                return 101
+
+            def popen(_args, **options):
+                options['stdout'].write(b'x' * 65537 if case == 'limit' else sentinel.encode())
+                child = Mock(pid=12345, poll=poll, returncode=None if case.startswith('cancel') else 101)
+                child.wait.return_value = -15
+                return child
+
+            readiness = [] if case in ('eof', 'cancel') else [True]
+            with patch.dict(globals(), os=fake_os, check_account=lambda _: account, pin=fake_pin,
+                            audit=lambda: current, CANCEL=0, WRITER_STARTED=False), \
+                    patch.object(subprocess, 'Popen', popen), \
+                    patch.object(select, 'select', return_value=(readiness, [], [])), \
+                    patch.object(sys, 'argv', ['synthetic', '--inside', '123456', '301']), redirect_stdout(output):
+                try:
+                    inner_main()
+                except SystemExit as exc:
+                    require(exc.code == 1, 'wrong inner failure code')
+                else:
+                    raise AssertionError('native failure passed')
+            payload = fake_os.write.call_args.args[1]
+            primary = ('native-exit', '101', 'check')
+            if case.startswith('cancel'):
+                primary = ('writer', '-15' if case == 'cancel-wait' else '-', 'cancelled')
+            require(len(payload) <= 96 and parse_detail(payload) == (*primary, *effects),
+                    'first failure or cleanup evidence lost')
+            require(output.getvalue().splitlines() == ([EMPTY] if case == 'native' else []),
+                    'incorrect cleanup receipt')
+            if effects[0] == 'withheld':
+                require((home / 'Library' / 'Keychains').is_dir(), 'unsafe writer cleanup')
+
+            def launch(args, **options):
+                index = PHASES.index(args[3])
+                code, text = [(0, READY), (37, READY), (1, REFUSED + '\n' + NO_WRITER),
+                              (1, output.getvalue())][index]
+                if index == 3:
+                    os.write(options['stderr'], payload)
+                return subprocess.CompletedProcess(args, code, text.encode())
+
+            observation = Observation()
+            with patch.dict(globals(), audit=lambda: current):
+                if case != 'native':
+                    rejected(supervise, [], current, launch, lambda _: None, observation)
+                    require(observation.stage == 'receipt', 'missing receipt not diagnosed')
+                else:
+                    trace = supervise([], current, launch, lambda _: None, observation)
+                    require(trace.endswith('inside=1:empty'), 'native failure mistaken for success')
+            log = StringIO()
+            frame = observation.frame(nonce)
+            with redirect_stdout(log):
+                display_diagnostic(frame.encode(), nonce)
+            expected = (f'inner_exit=1 stage={primary[0]} native_exit={primary[1]} first={primary[2]} '
+                        f'cleanup={effects[0]} group={effects[1]} eof={effects[2]} output={effects[3]}')
+            require(len(frame.encode()) <= 192 and expected in log.getvalue() and sentinel not in log.getvalue(),
+                    'sanitized diagnostic lost')
+            require(receipts(0, [frame]) == (False, False), 'diagnostic authorized cleanup')
+            rejected(session_result, 0, [frame], nonce, current[0], 501, (501, 300))
+
+    def fail_supervisor(_nonce, _profile, _args, state):
+        state.stage = 'profile'
+        raise OSError(sentinel)
+
+    channel = StringIO()
+    with patch.dict(globals(), run_session=fail_supervisor), redirect_stdout(channel), \
+            patch.object(sys, 'argv', ['synthetic', '--session', nonce, 'profile']):
+        try:
+            session_main()
+        except SystemExit as exc:
+            require(exc.code == 1, 'supervisor error exit lost')
+        else:
+            raise AssertionError('supervisor failure passed')
+    log = StringIO()
+    with redirect_stdout(log):
+        display_diagnostic(channel.getvalue().encode(), nonce)
+    require('supervisor=profile error=os-error' in log.getvalue() and sentinel not in channel.getvalue(),
+            'supervisor exception was lost or leaked')
+    rejected(session_result, 0, channel.getvalue().splitlines(), nonce, current[0], 501, (501, 300))
+
+    for raw in (sentinel.encode(), payload + b'\n' + payload, b'x' * 4096, b'\xff'):
+        require(parse_detail(raw) == MISSING, 'untrusted inner output accepted')
+    log = StringIO()
+    with redirect_stdout(log):
+        for invalid in (frame.replace(nonce, 'stale'), frame + '\n' + frame,
+                        frame.replace('cancelled', sentinel), frame.replace('missing', sentinel),
+                        frame.replace('receipt', sentinel), frame + 'x' * 256):
+            display_diagnostic(invalid.encode(), nonce)
+    require(not log.getvalue(), 'invalid diagnostic leaked')
+
+
 def self_test():
     def rejected(function, *args):
         try:
@@ -506,6 +1110,8 @@ def self_test():
                             (256, (NO_WRITER,)): (True, False)}.get((status, markers), (False, False))
                 require(receipts(status, ['diagnostic', *markers]) == expected, 'incorrect receipt gate')
     terminal_self_test()
+    session_self_test(rejected)
+    diagnostic_self_test(rejected)
     dummy = {'reason': 'compiler-artifact', 'target': {'kind': ['test'], 'name': 'native_credential_smoke'},
              'profile': {'test': True}, 'executable': '/synthetic/native_credential_smoke-000'}
     rejected(artifact, [])
@@ -525,7 +1131,8 @@ def self_test():
     from io import StringIO
     with redirect_stderr(StringIO()):
         rejected(supervised, [sys.executable, '-IB', '-c', 'import time; time.sleep(10)'], 0.1)
-    print('self-test: identity, directory, executable, process group, EOF, terminal recovery and 363 receipt cases passed')
+    print('self-test: identity, directory, executable, process group, EOF, terminal recovery, '
+          '363 receipt cases, authentication, session handshake and diagnostic isolation passed')
 
 
 if __name__ == '__main__':
@@ -535,13 +1142,13 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
         self_test()
     elif sys.argv[1:] == ['--hosted']:
-        hosted()
-    elif sys.argv[1:2] == ['--inside']:
         try:
-            inside()
-        except Exception:
-            if not WRITER_STARTED:
-                print(NO_WRITER, flush=True)
-            raise
+            hosted()
+        except Exception as exc:
+            raise SystemExit('hosted smoke failed: ' + fault(exc)) from None
+    elif sys.argv[1:2] == ['--session']:
+        session_main()
+    elif sys.argv[1:2] and sys.argv[1] in PHASES:
+        inner_main()
     else:
         raise SystemExit('explicit mode required')
