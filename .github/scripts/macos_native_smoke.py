@@ -1,6 +1,6 @@
 """Hosted macOS only. Never run this script or the test executable as root."""
 
-from contextlib import contextmanager, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr
 import ctypes
 import itertools
 import errno
@@ -42,11 +42,16 @@ PREFLIGHT = 'PREFLIGHT8:'
 
 # Observation only. Neither receipt parser nor the preflight gate consumes these
 # fields. No exception text, raw process output or supplied labels cross the PTY.
-INNER_STAGES = ('unknown', 'account', 'identity', 'probe', 'setup', 'writer',
+LOGIN_STAGES = ('account', 'identity', 'account-map', 'membership', 'login-pin', 'test-pin',
+                'audit-read', 'audit-match', 'login-extra', 'login-library', 'login-store',
+                'login-metadata', 'login-changed')
+INNER_STAGES = LOGIN_STAGES + ('unknown', 'test-empty', 'probe', 'setup', 'writer',
                 'native-exit', 'crud-proof', 'cleanup', 'complete')
-SUPERVISOR_STAGES = ('account', 'profile', 'audit', 'preflight', 'launch', 'receipt', 'sequence', 'complete')
+SUPERVISOR_STAGES = LOGIN_STAGES + ('test-empty', 'profile', 'login-clean', 'preflight', 'launch', 'receipt',
+                                   'sequence', 'complete')
 FAULTS = ('none', 'unknown', 'cancelled', 'check', 'timeout', 'os-error', 'subprocess', 'invalid-output', 'unexpected')
-CLEANUPS = ('unknown', 'not-started', 'withheld', 'failed', 'removed')
+CLEANUPS = ('unknown', 'not-started', 'withheld', 'failed', 'removed', 'dir-pin',
+            'keys-rmdir', 'library-rmdir', 'tmp-rmdir', 'test-extra')
 MISSING = ('unknown', '-', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown')
 
 
@@ -182,14 +187,14 @@ def require_success(output):
             'missing exact native test success or CRUD receipt')
 
 
-def supervised(args, timeout=90, *, detail=None):
+def supervised(args, timeout=90, *, detail=None, cwd=None):
     detail = detail or InnerDiagnostic()
     # Only the unprivileged new user can launch this writer. Require both its
     # process group and every holder of the inherited pipe to be gone.
     reader, writer = os.pipe()
     with os.fdopen(reader, 'rb', buffering=0) as lifetime, tempfile.TemporaryFile() as output:
         try:
-            child = subprocess.Popen(args, start_new_session=True, pass_fds=(writer,),
+            child = subprocess.Popen(args, cwd=cwd, start_new_session=True, pass_fds=(writer,),
                                      stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
         finally:
             os.close(writer)
@@ -251,37 +256,103 @@ def supervised(args, timeout=90, *, detail=None):
         return child.returncode, raw.decode('utf-8', errors='replace')
 
 
-def check_account(args):
+def login_state(home, uid, home_id, diagnostic):
+    # The account directory was empty before the pinned bootstrap profile.
+    # Recognize only empty system directories and canonical default encoding
+    # metadata. Never traverse a link or read any entry in a store directory.
+    diagnostic.stage = 'login-pin'
+    require(pin(home, uid, 0o700) == home_id, 'login directory changed')
+    state = {}
+    diagnostic.stage = 'login-extra'
+    for entry in home.iterdir():
+        diagnostic.stage = 'login-extra'
+        if entry.name == '.CFUserTextEncoding':
+            diagnostic.stage = 'login-metadata'
+            info = entry.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) in (0o600, 0o644) and info.st_size <= 16,
+                    'untrusted encoding metadata')
+            with os.fdopen(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                require(os.path.samestat(info, os.fstat(stream.fileno())) and stream.read(17) in
+                        (b'0:0', b'0:0\n', b'0x0:0x0', b'0x0:0x0\n'), 'unknown encoding metadata')
+            state[entry] = (info.st_dev, info.st_ino, info.st_ctime_ns)
+            continue
+        require(entry.name == 'Library', 'unexpected login entry')
+        diagnostic.stage = 'login-library'
+        state[entry] = pin(entry, uid, 0o700)
+        for directory in entry.iterdir():
+            diagnostic.stage = 'login-store' if directory.name == 'Keychains' else 'login-library'
+            require(directory.name in ('Caches', 'Preferences', 'Keychains'), 'unexpected library entry')
+            state[directory] = pin(directory, uid, 0o700)
+            require(not any(directory.iterdir()), 'nonempty login library')
+    return state
+
+
+def check_account(args, diagnostic):
     require(sys.platform == 'darwin' and os.environ.get('CLICKY_TRUSTED_PR') == 'true'
             and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
             and os.environ.get('GITHUB_ACTIONS') == 'true' and not CANCEL, 'untrusted login')
     uid, runner, auid, session = map(int, args[:4])
-    name, home_id, executable = args[4:]
-    home = Path(os.environ['HOME'])
-    require(home.parent.parent == Path('/private/tmp') and home.parent.name.startswith('clicky-session.')
-            and home.name == 'clicky-native-home.' + name and Path(executable).parent == home.parent
+    name, login_id, test_id, executable = args[4:]
+    login = Path(os.environ['HOME'])
+    home = login.parent / ('clicky-native-home.' + name)
+    require(login.parent.parent == Path('/private/tmp') and login.parent.name.startswith('clicky-session.')
+            and login.name == 'clicky-login-home.' + name and Path(executable).parent == login.parent
             and Path(executable).name.startswith('native_credential_smoke-'), 'invalid staging paths')
+    diagnostic.stage = 'identity'
     groups = {*os.getgroups(), os.getgid(), os.getegid()}
     require(100000 <= uid < 1000000 and uid == os.getuid() == os.geteuid() and uid != runner
             and not {0, 80}.intersection(groups), 'wrong account for supervision')
+    diagnostic.stage = 'account-map'
     account = pwd.getpwuid(uid)
     require(os.isatty(0) and account.pw_name == name and account.pw_gid == 20
-            and account.pw_dir == str(home) and Path.cwd() == home
-            and run(['/usr/bin/dsmemberutil', 'checkmembership', '-U', name, '-G', 'admin'])
-            == 'user is not a member of the group', 'login account, terminal or membership mismatch')
-    require(pin(home, uid, 0o700) == home_id, 'unexpected HOME')
-    return uid, runner, (auid, session), home, home_id, executable, groups
+            and account.pw_dir == str(login) and Path.cwd() == login, 'login account mapping changed')
+    diagnostic.stage = 'membership'
+    require(run(['/usr/bin/dsmemberutil', 'checkmembership', '-U', name, '-G', 'admin'])
+            == 'user is not a member of the group', 'unconfirmed membership')
+    diagnostic.stage = 'login-pin'
+    require(pin(login, uid, 0o700) == login_id, 'unexpected login directory')
+    diagnostic.stage = 'test-pin'
+    require(test_id != login_id and pin(home, uid, 0o700) == test_id, 'unexpected test HOME')
+    return uid, runner, (auid, session), login, login_id, home, test_id, executable, groups
+
+
+def checked_audit(diagnostic, expected=None):
+    diagnostic.stage = 'audit-read'
+    current = audit()
+    diagnostic.stage = 'audit-match'
+    require(expected is None or current == expected, 'audit session changed')
+    return current
+
+
+def verified_account(args, diagnostic, expected=None):
+    account = check_account(args, diagnostic)
+    uid, runner, baseline, *_, groups = account
+    current = checked_audit(diagnostic, expected)
+    diagnostic.stage = 'identity'
+    identity(uid, runner, baseline, current, os.getuid(), os.geteuid(), groups)
+    return account, current
 
 
 def inside(detail):
+    account, current = verified_account(sys.argv[4:], detail, tuple(map(int, sys.argv[2:4])))
+    uid, _, _, login, login_id, home, *_ = account
+    login_state(login, uid, login_id, detail)
+    detail.stage = 'test-empty'
+    require(not any(home.iterdir()), 'reused test HOME')
+    # An early identity or directory failure cannot attest safe removal.
+    try:
+        checked_phase(detail, account, current)
+    except Exception:
+        if not WRITER_STARTED:
+            print(NO_WRITER, flush=True)
+        raise
+
+
+def checked_phase(detail, account, current):
     global WRITER_STARTED
+    uid, runner, baseline, _, _, home, home_id, executable, groups = account
     mode = sys.argv[1]
-    uid, runner, baseline, home, home_id, executable, groups = check_account(sys.argv[4:])
-    detail.stage = 'identity'
-    current = audit()
-    require(current == tuple(map(int, sys.argv[2:4])), 'audit session changed')
-    identity(uid, runner, baseline, current, os.getuid(), os.geteuid(), groups)
-    require(not any(home.iterdir()), 'reused HOME')
     detail.stage = 'probe'
     if mode in ('--zero', '--nonzero'):
         print(READY, flush=True)
@@ -318,7 +389,7 @@ def inside(detail):
         WRITER_STARTED = True
         detail.stage, detail.cleanup = 'writer', 'withheld'
         code, text = supervised([executable, '--exact', CASE, '--nocapture', '--test-threads=1', '--color', 'never'],
-                                detail=detail)
+                                detail=detail, cwd=home)
         detail.stage = 'native-exit'
         safe = True
         require(code == 0 and not CANCEL, 'native test failed')
@@ -335,8 +406,11 @@ def inside(detail):
                 detail.cleanup = 'failed'
                 require(pin(home, uid, 0o700) == home_id, 'HOME changed')
                 for path, expected in reversed(list(dirs.items())):
+                    detail.cleanup = 'dir-pin'
                     require(pin(path, uid, 0o700) == expected, 'fixture directory changed')
+                    detail.cleanup = {keys: 'keys-rmdir', library: 'library-rmdir', tmp: 'tmp-rmdir'}[path]
                     path.rmdir()
+                detail.cleanup = 'test-extra'
                 require(not any(home.iterdir()), 'unexpected HOME contents')
                 detail.cleanup = 'removed'
                 if WRITER_STARTED:
@@ -521,8 +595,6 @@ def inner_main():
     except Exception as exc:
         if detail.first == 'none':
             detail.first = fault(exc)
-        if not WRITER_STARTED:
-            print(NO_WRITER, flush=True)
         raise SystemExit(1) from None
     finally:
         try:
@@ -558,20 +630,22 @@ def supervise(args, current, launch, authorize, observation=None):
     observation = observation or Observation()
     outcomes = []
     for mode, expected in zip(PHASES, EXPECTED):
-        observation.phase, observation.stage = mode[2:], 'audit'
+        observation.phase = mode[2:]
         observation.code, observation.detail = None, MISSING
-        require(not CANCEL and audit() == current, 'supervisor audit session changed')
+        checked_audit(observation, current)
+        require(not CANCEL, 'supervisor cancelled')
         if mode == '--inside':
             require(tuple(outcomes) == EXPECTED[:-1], 'unverified preflight')
             observation.stage = 'preflight'
             authorize(','.join(outcomes))
-            observation.stage = 'audit'
-            require(not CANCEL and audit() == current, 'session changed after preflight')
+            checked_audit(observation, current)
+            require(not CANCEL, 'cancelled after preflight')
         observation.stage = 'launch'
         result = observe_child([sys.executable, '-IB', __file__, mode, *map(str, current), *args],
                                115 if mode == '--inside' else 20, launch, observation)
+        checked_audit(observation, current)
         observation.stage = 'receipt'
-        require(not CANCEL and audit() == current and len(result.stdout) < 4096,
+        require(not CANCEL and len(result.stdout) < 4096,
                 'unconfirmed inner process')
         lines = result.stdout.decode('ascii', errors='replace').splitlines()
         code = result.returncode
@@ -613,8 +687,19 @@ def session_main():
             pass
 
 
+def classify_steps(steps):
+    # Invalid order, omission or duplication must abort before any removal.
+    success = steps == EXPECTED
+    refused = any(steps == EXPECTED[:i] + (f'{mode[2:]}=1:no-writer',)
+                  for i, mode in enumerate(PHASES))
+    failed_clean = steps == EXPECTED[:-1] + ('inside=1:empty',)
+    require(success or refused or failed_clean, 'invalid session sequence')
+    return success
+
+
 def run_session(nonce, profile_id, args, observation):
-    uid, runner, _, home, _, _, _ = check_account(args)
+    account, current = verified_account(args, observation)
+    uid, runner, _, home, home_id, test_home, test_id, _, _ = account
     observation.stage = 'profile'
     profile = home / '.profile'
     info = profile.lstat()
@@ -622,15 +707,45 @@ def run_session(nonce, profile_id, args, observation):
             and stat.S_IMODE(info.st_mode) == 0o444 and f'{info.st_dev}:{info.st_ino}' == profile_id,
             'unexpected login profile')
     profile.unlink()
-    observation.stage = 'audit'
-    current = audit()
+    initial = login_state(home, uid, home_id, observation)
+
+    def unchanged():
+        observation.stage = 'test-pin'
+        require(pin(test_home, uid, 0o700) == test_id, 'test HOME changed')
+        state = login_state(home, uid, home_id, observation)
+        observation.stage = 'login-changed'
+        require(state == initial, 'login state changed')
+
     def authorize(trace):
+        unchanged()
+        observation.stage = 'preflight'
         print(f'\n{PREFLIGHT}{nonce}:{uid}:{current[0]}:{current[1]}:{trace}', flush=True)
         require(select.select([sys.stdin], [], [], 10)[0]
                 and sys.stdin.buffer.readline(128) == f'proceed-{nonce}\n'.encode('ascii'),
                 'runner did not confirm preflight')
 
     outcomes = supervise(args, current, subprocess.run, authorize, observation)
+    observation.stage = 'sequence'
+    success = classify_steps(tuple(outcomes.split(',')))
+    # supervise has waited for each child and validated its stdout. A failed
+    # phase may clean up only after NO_WRITER or confirmed writer group + EOF.
+    confirmed, _ = verified_account(args, observation, current)
+    require(not CANCEL and confirmed == account, 'login identity changed')
+    unchanged()
+    observation.stage = 'test-empty'
+    require(not any(test_home.iterdir()), 'test HOME not empty')
+    observation.stage = 'login-clean'
+    for entry in reversed(initial):
+        require(not CANCEL and pin(home, uid, 0o700) == home_id, 'changed login directory')
+        if entry.name == '.CFUserTextEncoding':
+            info = entry.lstat()
+            require(initial[entry] == (info.st_dev, info.st_ino, info.st_ctime_ns), 'replaced metadata')
+            entry.unlink()
+        else:
+            require(pin(entry, uid, 0o700) == initial[entry], 'replaced system directory')
+            entry.rmdir()
+    require(pin(home, uid, 0o700) == home_id and not any(home.iterdir()), 'login directory not empty')
+    observation.stage = 'complete' if success else 'sequence'
     print(f'\n{PREFIX}{nonce}:{uid}:{current[0]}:{current[1]}:{outcomes}', flush=True)
 
 
@@ -652,13 +767,8 @@ def session_result(status, lines, nonce, uid, runner, baseline):
     preflight = f'{PREFLIGHT}{nonce}:{uid}:{auid}:{session}:' + ','.join(EXPECTED[:-1])
     require(records == ([preflight, frames[0]] if len(steps) == 4 else [frames[0]]),
             'missing or conflicting preflight')
-    success = steps == EXPECTED
-    refused = any(steps == EXPECTED[:i] + (f'{mode[2:]}=1:no-writer',)
-                  for i, mode in enumerate(PHASES))
-    failed_clean = steps == EXPECTED[:-1] + ('inside=1:empty',)
-    require(success or refused or failed_clean, 'invalid session sequence')
-    if steps != ('zero=1:no-writer',):
-        audit_identity(uid, runner, baseline, current)
+    success = classify_steps(steps)
+    audit_identity(uid, runner, baseline, current)
     print(f'login uid={uid} audit={current} runner={runner} runner_audit={baseline} inner={trace}', flush=True)
     return True, success
 
@@ -716,7 +826,34 @@ def authenticate(name, uid, record, guid, home, home_id, gate):
         secret[:] = bytes(len(secret))
 
 
+def new_private_home(path, runner, pins):
+    path.mkdir(mode=0o700)
+    # Keep both directory inodes allocated through the final removal checks.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    pins.callback(os.close, fd)
+    info = os.fstat(fd)
+    expected = f'{info.st_dev}:{info.st_ino}'
+    require(pin(path, runner, 0o700) == expected and not any(path.iterdir()), 'new directory not empty')
+    return expected
+
+
+@contextmanager
+def cleanup_step(step):
+    try:
+        yield
+    except Exception as exc:
+        code = exit_field(exc.returncode) if isinstance(exc, subprocess.CalledProcessError) else '-'
+        print(f'cleanup step={step} error={fault(exc)} exit={code}', file=sys.stderr, flush=True)
+        raise
+    print(f'cleanup step={step} ok', flush=True)
+
+
 def hosted():
+    with ExitStack() as pins:
+        hosted_run(pins)
+
+
+def hosted_run(pins):
     runner = os.getuid()
     require(sys.platform == 'darwin' and runner == os.geteuid() != 0 and not CANCEL
             and all(os.environ.get(k) == v for k, v in {
@@ -748,7 +885,8 @@ def hosted():
             continue
         raise RuntimeError('existing account')
     stage = Path(tempfile.mkdtemp(prefix='clicky-session.', dir='/private/tmp'))
-    home = stage / ('clicky-native-home.' + name)
+    home = stage / ('clicky-login-home.' + name)
+    test_home = stage / ('clicky-native-home.' + name)
     script, binary = stage / 'session.py', stage / source.name
     created = False
     home_owner = runner
@@ -756,7 +894,7 @@ def hosted():
     safe = True
     stage_mode = 0o700
     stage_id = pin(stage, runner, stage_mode)
-    home_id = None
+    home_id = test_id = None
     try:
         for src, dst, mode in ((Path(__file__), script, 0o444), (source, binary, 0o555)):
             shutil.copyfile(src, dst)
@@ -764,8 +902,9 @@ def hosted():
         stage.chmod(0o711)
         stage_mode = 0o711
         require(pin(stage, runner, stage_mode) == stage_id, 'staging directory replaced')
-        home.mkdir(mode=0o700)
-        home_id = pin(home, runner, 0o700)
+        home_id = new_private_home(home, runner, pins)
+        test_id = new_private_home(test_home, runner, pins)
+        require(home_id != test_id, 'login and test directories alias')
         require(not CANCEL, 'cancelled before account setup')
         run(SUDO + DSCL + ['-create', record, 'GeneratedUID', guid])
         created = True
@@ -778,47 +917,71 @@ def hosted():
                 and pwd.getpwuid(uid).pw_name == name and pin(home, runner, 0o700) == home_id,
                 'unverified account setup')
         nonce = secrets.token_hex(24)
-        args = [str(uid), str(runner), *map(str, runner_audit), name, home_id, str(binary)]
+        args = [str(uid), str(runner), *map(str, runner_audit), name, home_id, test_id, str(binary)]
         require(not any(home.iterdir()), 'unexpected new HOME contents')
         profile_meta = bootstrap_profile(home, nonce, args)
         require(pin(home, runner, 0o700) == home_id, 'private HOME changed during initialization')
-        run(SUDO + ['/usr/sbin/chown', '-h', f'{uid}:20', str(home)])
+        require(pin(test_home, runner, 0o700) == test_id and not any(test_home.iterdir()), 'test HOME changed')
+        run(SUDO + ['/usr/sbin/chown', '-h', f'{uid}:20', str(home), str(test_home)])
         home_owner = uid
-        require(not CANCEL and pin(home, uid, 0o700) == home_id, 'unexpected HOME ownership')
+        require(not CANCEL and pin(home, uid, 0o700) == home_id
+                and pin(test_home, uid, 0o700) == test_id, 'unexpected HOME ownership')
         safe = False
         gate = (nonce, uid, runner, runner_audit)
         status, lines = authenticate(name, uid, record, guid, home, home_id, gate)
         try:
             safe, success = session_result(status, lines, nonce, uid, runner, runner_audit)
         except Exception:
-            print('login wrapper or session receipt rejected; removal withheld', file=sys.stderr)
+            print('login wrapper or session receipt rejected; removal withheld; VM disposal required', file=sys.stderr)
             raise
         print(f'writer receipt permits removal={safe} native_success={success}', flush=True)
         require(success, 'login failed or incomplete native receipt')
     finally:
         with cleanup_evidence('account and HOME cleanup'):
-            require(safe, 'unconfirmed login or writer cleanup; withholding removal for VM disposal')
-            require(pin(stage, runner, stage_mode) == stage_id, 'staging identity changed')
+            with cleanup_step('stage-pin'):
+                require(safe, 'unconfirmed login or writer cleanup; withholding removal for VM disposal')
+                require(pin(stage, runner, stage_mode) == stage_id, 'staging identity changed')
+            if home_id is not None:
+                with cleanup_step('login-pin'):
+                    require(pin(home, home_owner, 0o700) == home_id, 'changed login directory')
+            if test_id is not None:
+                with cleanup_step('test-pin'):
+                    require(pin(test_home, home_owner, 0o700) == test_id, 'changed test HOME')
             if created:
-                require(account_matches(record, guid), 'refusing to delete foreign account')
-                require(pin(home, home_owner, 0o700) == home_id, 'refusing to remove changed HOME')
-                if home_owner == uid:
-                    require(pwd.getpwuid(uid).pw_name == name and pwd.getpwnam(name).pw_dir == str(home),
-                            'account or HOME mapping changed')
-                    run(SUDO + ['/bin/rmdir', str(home)])
-                run(SUDO + DSCL + ['-delete', record])
-                require(name not in run(DSCL + ['-list', '/Users']).splitlines(), 'account still present')
-            if home.exists():
-                require(pin(home, runner, 0o700) == home_id, 'unexpected HOME')
-                if profile_meta is not None:
-                    profile = home / '.profile'
-                    require(os.path.samestat(profile.lstat(), profile_meta), 'changed bootstrap profile')
-                    profile.unlink()
-                home.rmdir()
-            for path in (script, binary):
-                path.unlink(missing_ok=True)
-            stage.rmdir()
-            print('cleanup: temporary account, private HOME and staged files absent')
+                with cleanup_step('account-binding'):
+                    require(account_matches(record, guid), 'refusing to delete foreign account')
+                    if home_owner == uid:
+                        require(pwd.getpwuid(uid).pw_name == name and pwd.getpwnam(name).pw_dir == str(home),
+                                'account or HOME mapping changed')
+            if test_id is not None:
+                with cleanup_step('test-rmdir'):
+                    require(pin(test_home, home_owner, 0o700) == test_id, 'changed test HOME')
+                    if home_owner == uid:
+                        run(SUDO + ['/bin/rmdir', str(test_home)])
+                    else:
+                        test_home.rmdir()
+            if home_id is not None:
+                with cleanup_step('login-rmdir'):
+                    require(pin(home, home_owner, 0o700) == home_id, 'changed login directory')
+                    if home_owner == uid:
+                        run(SUDO + ['/bin/rmdir', str(home)])
+                    else:
+                        if profile_meta is not None:
+                            profile = home / '.profile'
+                            require(os.path.samestat(profile.lstat(), profile_meta), 'changed bootstrap profile')
+                            profile.unlink()
+                        home.rmdir()
+            if created:
+                with cleanup_step('account-delete'):
+                    require(account_matches(record, guid), 'account changed before removal')
+                    run(SUDO + DSCL + ['-delete', record])
+                with cleanup_step('account-absent'):
+                    require(name not in run(DSCL + ['-list', '/Users']).splitlines(), 'account still present')
+            with cleanup_step('stage-rmdir'):
+                for path in (script, binary):
+                    path.unlink(missing_ok=True)
+                stage.rmdir()
+            print('cleanup: temporary account, login and test directories and staged files absent')
     require(not CANCEL, 'runner cancelled')
 
 
@@ -901,7 +1064,9 @@ def session_self_test(rejected):
     with redirect_stdout(StringIO()):
         require(session_result(0, [pre, final], *gate) == (True, True), 'successful session lost')
         refused = PREFIX + 'sample-id:123456:501:300:zero=1:no-writer'
-        require(session_result(0, [refused], *gate) == (True, False), 'PAM zero hid refusal')
+        rejected(session_result, 0, [refused], *gate)
+        verified = PREFIX + tag + 'zero=1:no-writer'
+        require(session_result(0, [verified], *gate) == (True, False), 'PAM zero hid refusal')
         require(session_result(0, [pre, final.replace('0:complete', '1:empty')], *gate) == (True, False),
                 'inner failure hidden')
         for lines in ([], [final], [final, pre], [pre, pre, final], [pre, final, final],
@@ -969,7 +1134,7 @@ def diagnostic_self_test(rejected):
     for case, effects in cases.items():
         with tempfile.TemporaryDirectory() as root:
             home = Path(root)
-            account = (current[0], 501, (501, 300), home, 'pin', 'synthetic', {20})
+            account = (current[0], 501, (501, 300), home, 'login', home, 'pin', 'synthetic', {20})
             # Exercise the real supervisor, including the anonymous pipe and
             # output cap. No process or signal may escape the synthetic setup.
             fake_os = Mock(wraps=os, environ={}, devnull=os.devnull, write=Mock(), umask=Mock())
@@ -1001,7 +1166,8 @@ def diagnostic_self_test(rejected):
                 return child
 
             readiness = [] if case in ('eof', 'cancel') else [True]
-            with patch.dict(globals(), os=fake_os, check_account=lambda _: account, pin=fake_pin,
+            with patch.dict(globals(), os=fake_os, check_account=lambda *_: account, pin=fake_pin,
+                            login_state=lambda *_: {},
                             audit=lambda: current, CANCEL=0, WRITER_STARTED=False), \
                     patch.object(subprocess, 'Popen', popen), \
                     patch.object(select, 'select', return_value=(readiness, [], [])), \
@@ -1081,6 +1247,158 @@ def diagnostic_self_test(rejected):
     require(not log.getvalue(), 'invalid diagnostic leaked')
 
 
+def home_self_test(rejected):
+    from unittest.mock import Mock, patch
+
+    with tempfile.TemporaryDirectory() as root, ExitStack() as pins:
+        owner = os.getuid()
+        login = Path(root).resolve() / 'login'
+        home = login.with_name('test')
+        login_id = new_private_home(login, owner, pins)
+        home_id = new_private_home(home, owner, pins)
+        diagnostic = InnerDiagnostic()
+        metadata = login / '.CFUserTextEncoding'
+        metadata.write_bytes(b'0:0')
+        metadata.chmod(0o600)
+        keys = login / 'Library' / 'Keychains'
+        keys.mkdir(parents=True, mode=0o700)
+        state = login_state(login, owner, login_id, diagnostic)
+        require(metadata in state and keys in state and not any(home.iterdir()), 'login state not isolated')
+        foreign = keys / 'foreign'
+        foreign.write_bytes(b'keep')
+        rejected(login_state, login, owner, login_id, diagnostic)
+        require(diagnostic.stage == 'login-store' and foreign.read_bytes() == b'keep', 'foreign store ignored')
+        foreign.unlink()
+        metadata.write_bytes(b'unrecognized')
+        rejected(login_state, login, owner, login_id, diagnostic)
+        require(diagnostic.stage == 'login-metadata' and metadata.exists(), 'unknown metadata removed')
+        metadata.unlink()
+        metadata.symlink_to(home)
+        rejected(login_state, login, owner, login_id, diagnostic)
+        metadata.unlink()
+        foreign = home / 'foreign'
+        foreign.write_bytes(b'keep')
+        account = (123456, 501, (501, 300), login, login_id, home, home_id, 'synthetic', {20})
+        fake = Mock()
+        fake.getuid.return_value = fake.geteuid.return_value = 123456
+        with patch.dict(globals(), os=fake, check_account=lambda *_: account,
+                        audit=lambda: (123456, 301), login_state=lambda *_: state), \
+                patch.object(sys, 'argv', ['synthetic', '--zero', '123456', '301']):
+            rejected(inside, diagnostic)
+            require(diagnostic.stage == 'test-empty', 'nonempty test HOME accepted')
+            fake.geteuid.return_value = 501
+            rejected(inside, diagnostic)
+            require(diagnostic.stage == 'identity', 'effective UID drift accepted')
+            rejected(checked_audit, diagnostic, (123456, 302))
+            require(diagnostic.stage == 'audit-match', 'session drift accepted')
+            with patch.dict(globals(), audit=Mock(side_effect=RuntimeError('unavailable'))):
+                rejected(checked_audit, diagnostic)
+                require(diagnostic.stage == 'audit-read', 'audit read failure lost')
+        require(foreign.read_bytes() == b'keep', 'foreign test file changed')
+        login.rename(login.with_name('previous'))
+        login.mkdir(mode=0o700)
+        rejected(login_state, login, owner, login_id, diagnostic)
+        require(diagnostic.stage == 'login-pin', 'replaced login directory accepted')
+
+
+def login_cleanup_self_test(rejected):
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import Mock, patch
+
+    # Exercise both sides of the control channel. Only child execution, account
+    # lookups, audit identity and terminal input are synthetic.
+    owner = os.getuid()
+    uid = 123456 if owner != 123456 else 123457
+    gate = ('cleanup-test', uid, owner, (owner, 300))
+    current = (uid, 301)
+    real_pin, real_state = pin, login_state
+    good = [(0, READY), (37, READY), (1, REFUSED + '\n' + NO_WRITER), (0, EMPTY + '\n' + END)]
+    paths = [good, good[:-1] + [(1, EMPTY)]] + [good[:i] + [(1, NO_WRITER)] for i in range(4)]
+    changes = ('none', 'uid', 'audit', 'foreign', 'test', 'metadata', 'bad', 'wrong-code', 'cleanup-error')
+    for replies, change in itertools.product(paths, changes):
+        with tempfile.TemporaryDirectory() as root, ExitStack() as pins:
+            login = Path(root).resolve() / 'login'
+            home = login.with_name('test')
+            login_id = new_private_home(login, owner, pins)
+            home_id = new_private_home(home, owner, pins)
+            account = (uid, owner, gate[3], login, login_id, home, home_id, 'synthetic', {20})
+            profile = login / '.profile'
+            profile.touch()
+            profile.chmod(0o444)
+            meta = profile.lstat()
+            encoding = login / '.CFUserTextEncoding'
+            encoding.write_bytes(b'0:0')
+            encoding.chmod(0o600)
+            directory = login / 'Library' / 'Preferences'
+            directory.mkdir(mode=0o700, parents=True)
+            foreign = (home if change == 'test' else login) / 'unknown'
+            tty = Mock()
+            tty.buffer.readline.return_value = b'proceed-cleanup-test\n'
+            observed = Observation()
+            channel = StringIO()
+            audit_mock = Mock(return_value=current)
+            effective = Mock(return_value=uid)
+
+            def launch(args, **options):
+                index = PHASES.index(args[3])
+                code, text = replies[index]
+                if index == len(replies) - 1:
+                    if change == 'uid':
+                        effective.return_value = owner
+                    elif change == 'audit':
+                        audit_mock.return_value = (uid, 302)
+                    elif change in ('foreign', 'test'):
+                        foreign.write_bytes(b'keep')
+                    elif change == 'metadata':
+                        encoding.rename(login.parent / 'prior')
+                        encoding.write_bytes(b'0:0')
+                    elif change == 'bad':
+                        text += '\n' + END
+                    elif change == 'wrong-code':
+                        code = 2
+                    if code:
+                        os.write(options['stderr'], b'setup|-|check|not-started|unknown|unknown|unknown')
+                return subprocess.CompletedProcess(args, code, text.encode())
+
+            unlink = Path.unlink
+
+            def remove(path, *args, **kwargs):
+                if change == 'cleanup-error' and path == encoding:
+                    raise PermissionError('synthetic cleanup failure')
+                return unlink(path, *args, **kwargs)
+
+            with patch.dict(globals(), audit=audit_mock, check_account=lambda *_: account,
+                            pin=lambda path, _, mode: real_pin(path, owner, mode),
+                            login_state=lambda path, _, ident, diag: real_state(path, owner, ident, diag)), \
+                    patch.object(os, 'getuid', return_value=uid), patch.object(os, 'geteuid', effective), \
+                    patch.object(Path, 'unlink', remove), patch.object(subprocess, 'run', launch), \
+                    patch.object(sys, 'stdin', tty), \
+                    patch.object(select, 'select', return_value=([tty], [], [])), redirect_stdout(channel):
+                args = (gate[0], f'{meta.st_dev}:{meta.st_ino}', [], observed)
+                if change == 'none':
+                    run_session(*args)
+                    result = session_result(0, channel.getvalue().splitlines(), *gate)
+                    require(result == (True, replies == good), 'cleanup changed the test result')
+                    require(not any(login.iterdir()) and not any(home.iterdir()), 'login metadata remained')
+                else:
+                    if change == 'cleanup-error':
+                        try:
+                            run_session(*args)
+                        except PermissionError as exc:
+                            observed.error = fault(exc)
+                        require(observed.stage == 'login-clean' and observed.error == 'os-error'
+                                and encoding.exists(), 'secondary cleanup failure lost')
+                    else:
+                        rejected(run_session, *args)
+                        require(encoding.exists() and directory.is_dir(), 'invalid session removed metadata')
+                    rejected(session_result, 0, channel.getvalue().splitlines(), *gate)
+                    if change in ('foreign', 'test'):
+                        require(foreign.read_bytes() == b'keep', 'foreign entry removed')
+                if replies[-1][0]:
+                    require(observed.detail[2] == 'check', 'primary diagnostic lost')
+
+
 def self_test():
     def rejected(function, *args):
         try:
@@ -1111,6 +1429,8 @@ def self_test():
                 require(receipts(status, ['diagnostic', *markers]) == expected, 'incorrect receipt gate')
     terminal_self_test()
     session_self_test(rejected)
+    home_self_test(rejected)
+    login_cleanup_self_test(rejected)
     diagnostic_self_test(rejected)
     dummy = {'reason': 'compiler-artifact', 'target': {'kind': ['test'], 'name': 'native_credential_smoke'},
              'profile': {'test': True}, 'executable': '/synthetic/native_credential_smoke-000'}
@@ -1132,7 +1452,8 @@ def self_test():
     with redirect_stderr(StringIO()):
         rejected(supervised, [sys.executable, '-IB', '-c', 'import time; time.sleep(10)'], 0.1)
     print('self-test: identity, directory, executable, process group, EOF, terminal recovery, '
-          '363 receipt cases, authentication, session handshake and diagnostic isolation passed')
+          '363 receipt cases, authentication, session handshake, separate homes, '
+          '54 login cleanup cases and diagnostic isolation passed')
 
 
 if __name__ == '__main__':
