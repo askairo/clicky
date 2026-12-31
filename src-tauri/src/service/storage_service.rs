@@ -33,6 +33,10 @@ fn config_path() -> Result<PathBuf, String> {
     ))
 }
 
+#[cfg(test)]
+use crate::service::test_support::clicky_data_dir;
+
+#[cfg(not(test))]
 fn clicky_data_dir() -> Result<PathBuf, String> {
     // Store app-owned data under the user profile so the app stays portable across working directories.
     let home = std::env::var_os("USERPROFILE")

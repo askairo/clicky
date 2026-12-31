@@ -63,6 +63,8 @@ If you point an IntelliJ IDEA `Run/Debug Configuration` to `~/.clicky/env/idea/c
 
 ## Related Docs
 
+- MCP setup and local client examples: `docs/mcp.md`
+- Upgrade, backup and rollback: `docs/upgrade-rollback.md`
 - Platform differences and FAQ: `docs/platform-differences.md`
 - Release and signing strategy: `docs/release-signing.md`
 - Acceptance scripts and cases: `docs/acceptance.md`
@@ -132,6 +134,8 @@ open /Applications/clicky.app
 
 ## 相关文档
 
+- MCP 接入与本地客户端示例：`docs/mcp.md`
+- 升级、备份与回退：`docs/upgrade-rollback.md`
 - 平台差异与常见问题：`docs/platform-differences.md`
 - 发布与签名策略：`docs/release-signing.md`
 - 验收脚本与用例：`docs/acceptance.md`

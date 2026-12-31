@@ -24,6 +24,43 @@ mod platform {
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 mod other_impl;
 
+#[cfg(not(test))]
+use platform::CurrentEnvApplier;
+
+#[cfg(test)]
+use crate::service::test_support::SYSTEM;
+
+#[cfg(test)]
+struct CurrentEnvApplier;
+
+#[cfg(test)]
+impl EnvApplier for CurrentEnvApplier {
+    fn apply_var_persistent(&self, key: &str, value: &str) -> Result<(), String> {
+        SYSTEM.with_borrow_mut(|system| {
+            system.variables.insert(key.into(), value.into());
+        });
+        Ok(())
+    }
+
+    fn persist_shell_env_snapshot(&self, _: &[(String, String)]) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn runtime_capabilities(&self) -> RuntimeCapabilities {
+        // Only static platform hints and the test-scoped shell file path.
+        platform::CurrentEnvApplier.runtime_capabilities()
+    }
+
+    fn read_persistent_var(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(SYSTEM.with_borrow(|system| system.variables.get(key).cloned()))
+    }
+
+    fn notify_environment_change(&self) -> Result<(), String> {
+        SYSTEM.with_borrow_mut(|system| system.notifications += 1);
+        Ok(())
+    }
+}
+
 pub trait EnvApplier {
     /// Writes one variable into the platform's persistent scope.
     fn apply_var_persistent(&self, key: &str, value: &str) -> Result<(), String>;
@@ -42,31 +79,31 @@ pub trait EnvApplier {
 
 /// Writes one variable through the current platform adapter.
 pub fn apply_var_persistent(key: &str, value: &str) -> Result<(), String> {
-    let applier = platform::CurrentEnvApplier;
+    let applier = CurrentEnvApplier;
     applier.apply_var_persistent(key, value)
 }
 
 /// Persists a shell snapshot when the current platform supports it.
 pub fn persist_shell_env_snapshot(items: &[(String, String)]) -> Result<Option<String>, String> {
-    let applier = platform::CurrentEnvApplier;
+    let applier = CurrentEnvApplier;
     applier.persist_shell_env_snapshot(items)
 }
 
 /// Returns the current platform capability summary.
 pub fn runtime_capabilities() -> RuntimeCapabilities {
-    let applier = platform::CurrentEnvApplier;
+    let applier = CurrentEnvApplier;
     applier.runtime_capabilities()
 }
 
 /// Reads one variable from the current platform adapter.
 pub fn read_persistent_var(key: &str) -> Result<Option<String>, String> {
-    let applier = platform::CurrentEnvApplier;
+    let applier = CurrentEnvApplier;
     applier.read_persistent_var(key)
 }
 
 /// Signals to the host OS that the environment has changed.
 pub fn notify_environment_change() -> Result<(), String> {
-    let applier = platform::CurrentEnvApplier;
+    let applier = CurrentEnvApplier;
     applier.notify_environment_change()
 }
 

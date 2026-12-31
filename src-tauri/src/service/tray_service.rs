@@ -74,6 +74,7 @@ pub fn sync_tray_menu(app: &AppHandle) {
 /// Shows and focuses the existing main window instead of opening a duplicate.
 pub fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
         let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
         let _ = window.show();
         let _ = window.unminimize();
@@ -83,8 +84,28 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
-/// Hides the main window and returns the app to menu-bar-only mode on macOS.
+const CLEAR_WEBSITE_SECRETS: &str = "window.dispatchEvent(new Event('clicky-main-window-hiding'));";
+
+pub fn clear_hidden_window_secrets(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.eval(CLEAR_WEBSITE_SECRETS);
+    }
+}
+
+/// Hides the main window after the WebView has cleared any displayed website password.
 pub fn hide_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let app = app.clone();
+        // If dispatch fails, keep the window open so an uncleared WebView cannot be restored from the tray.
+        let _ = window.eval_with_callback(CLEAR_WEBSITE_SECRETS, move |_| {
+            finish_hiding_main_window(&app);
+        });
+    } else {
+        finish_hiding_main_window(app);
+    }
+}
+
+fn finish_hiding_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
@@ -124,4 +145,38 @@ pub fn setup_tray(app: &mut tauri::App) -> Result<(), tauri::Error> {
 
     tray_builder.build(app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::test_support::DataDirGuard;
+    use crate::{current_recent_env, remember_recent_env};
+
+    #[test]
+    fn acceptance_p26_tray_recent_slots_and_labels_survive_reload() {
+        let guard = DataDirGuard::new("clicky-p26-tray");
+        let state = AppRuntimeState::default();
+        let labels = |state: &AppRuntimeState| {
+            let recent = state.recent_snapshot();
+            [0, 1].map(|index| format_recent_menu_label(recent.get(index), index))
+        };
+        assert_eq!(labels(&state), ["最近环境 1（暂无）", "最近环境 2（暂无）"]);
+        remember_recent_env(&state, "worker", "dev");
+        remember_recent_env(&state, "api", "dev");
+        assert_eq!(labels(&state), ["api/dev", "worker/dev"]);
+        remember_recent_env(&state, "api", "sit");
+        remember_recent_env(&state, "api", "sit");
+        assert_eq!(labels(&state), ["api/sit", "api/dev"]);
+        assert!(state.recent_at(2).is_none());
+        assert!(guard.root.path().join(".clicky/recent_envs.json").is_file());
+
+        let reloaded = AppRuntimeState::default();
+        reloaded.load_from_disk().unwrap();
+        assert_eq!(labels(&reloaded), labels(&state));
+        assert_eq!(current_recent_env(&reloaded), state.recent_at(0));
+        let second = reloaded.recent_at(1).unwrap();
+        remember_recent_env(&reloaded, &second.group, &second.env);
+        assert_eq!(labels(&reloaded), ["api/dev", "api/sit"]);
+    }
 }

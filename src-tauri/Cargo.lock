@@ -479,10 +479,11 @@ dependencies = [
 
 [[package]]
 name = "clicky"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "chrono",
+ "dirs",
  "log",
  "rusqlite",
  "serde",
@@ -493,6 +494,9 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
+ "tempfile",
+ "url",
+ "uuid",
  "windows-sys 0.61.2",
  "winreg",
 ]

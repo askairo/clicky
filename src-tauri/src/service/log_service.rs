@@ -157,66 +157,10 @@ fn write_line(path: &Path, line: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static TEST_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
-
-    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-        TEST_MUTEX
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn unique_temp_dir(prefix: &str) -> PathBuf {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock before UNIX_EPOCH")
-            .as_nanos();
-        std::env::temp_dir().join(format!("clicky-{}-{}", prefix, stamp))
-    }
-
-    struct DataDirGuard {
-        path: PathBuf,
-        old_home: Option<std::ffi::OsString>,
-        old_userprofile: Option<std::ffi::OsString>,
-    }
-
-    impl DataDirGuard {
-        fn new(prefix: &str) -> Self {
-            let path = unique_temp_dir(prefix);
-            fs::create_dir_all(&path).expect("create temp data dir");
-            let old_home = std::env::var_os("HOME");
-            let old_userprofile = std::env::var_os("USERPROFILE");
-            std::env::set_var("HOME", &path);
-            std::env::set_var("USERPROFILE", &path);
-            Self {
-                path,
-                old_home,
-                old_userprofile,
-            }
-        }
-    }
-
-    impl Drop for DataDirGuard {
-        fn drop(&mut self) {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+    use crate::service::test_support::DataDirGuard;
 
     #[test]
     fn cleanup_old_logs_removes_expired_files() {
-        let _lock = test_lock();
         let _guard = DataDirGuard::new("log-cleanup");
 
         let dir = log_dir().expect("resolve log dir");

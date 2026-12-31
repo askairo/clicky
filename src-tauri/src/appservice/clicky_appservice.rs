@@ -745,68 +745,10 @@ fn merge_import(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::service::test_support::{recorded_hooks, DataDirGuard, SYSTEM};
 
-    static TEST_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
-
-    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-        TEST_MUTEX
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn unique_temp_dir(prefix: &str) -> PathBuf {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock before UNIX_EPOCH")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "clicky-{}-{}-{}",
-            prefix,
-            std::process::id(),
-            stamp
-        ))
-    }
-
-    struct DataDirGuard {
-        path: PathBuf,
-        old_home: Option<std::ffi::OsString>,
-        old_userprofile: Option<std::ffi::OsString>,
-    }
-
-    impl DataDirGuard {
-        fn new(prefix: &str) -> Self {
-            let path = unique_temp_dir(prefix);
-            fs::create_dir_all(&path).expect("create temp data dir");
-            let old_home = std::env::var_os("HOME");
-            let old_userprofile = std::env::var_os("USERPROFILE");
-            std::env::set_var("HOME", &path);
-            std::env::set_var("USERPROFILE", &path);
-            Self {
-                path,
-                old_home,
-                old_userprofile,
-            }
-        }
-    }
-
-    impl Drop for DataDirGuard {
-        fn drop(&mut self) {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_userprofile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-            let _ = fs::remove_dir_all(&self.path);
-        }
+    fn p26_config() -> ConfigFile {
+        serde_json::from_str(include_str!("../../../tests/fixtures/p26.json")).unwrap()
     }
 
     fn sample_config() -> ConfigFile {
@@ -841,24 +783,6 @@ mod tests {
         ConfigFile {
             groups,
             environments: HashMap::new(),
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn remove_registry_env_value(key: &str) {
-        use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
-        use winreg::RegKey;
-
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok(env_key) = hkcu.open_subkey_with_flags("Environment", KEY_WRITE) {
-            let _ = env_key.delete_value(key);
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn cleanup_registry_values(keys: &[String]) {
-        for key in keys {
-            remove_registry_env_value(key);
         }
     }
 
@@ -912,13 +836,12 @@ mod tests {
 
     #[test]
     fn acceptance_export_import_roundtrip() {
-        let _lock = test_lock();
-        let _guard = DataDirGuard::new("export-import");
+        let guard = DataDirGuard::new("export-import");
 
         let config = sample_config();
         storage_service::save_config(&config).expect("save initial config");
 
-        let export_path = unique_temp_dir("export-file").with_extension("yaml");
+        let export_path = guard.root.path().join("export.yaml");
         let export_result = export_config_flow(ExportRequest {
             output_path: export_path.display().to_string(),
             group_names: vec!["default".to_string()],
@@ -976,13 +899,10 @@ mod tests {
             vars.get("CLICKY_TEST_TOKEN"),
             Some(&"token-123".to_string())
         );
-
-        let _ = fs::remove_file(&export_path);
     }
 
     #[test]
-    fn acceptance_hooks_run_and_report() {
-        let _lock = test_lock();
+    fn acceptance_hooks_dispatched_with_empty_receipt() {
         let _guard = DataDirGuard::new("hooks");
 
         let config = sample_config();
@@ -999,50 +919,43 @@ mod tests {
         assert_eq!(result.summary.success, 2);
         assert_eq!(result.summary.failed, 0);
         assert!(result.hook_results.is_empty());
+        assert_eq!(recorded_hooks(), ["echo clicky hook"]);
     }
 
     #[test]
     fn acceptance_hooks_are_queued_without_blocking() {
-        let _lock = test_lock();
-        let _guard = DataDirGuard::new("hooks-async");
+        let _guard = DataDirGuard::new("hooks-queue");
+        storage_service::save_config(&sample_config()).unwrap();
+        let (release, wait) = std::sync::mpsc::sync_channel(0);
+        SYSTEM.with_borrow_mut(|system| system.hook_release = Some(wait));
 
-        let mut config = sample_config();
-        if let Some(group) = config.groups.get_mut("default") {
-            if let Some(env) = group.environments.get_mut("dev") {
-                #[cfg(target_os = "windows")]
-                let hook_cmd = "powershell -NoProfile -Command Start-Sleep -Seconds 1".to_string();
-                #[cfg(not(target_os = "windows"))]
-                let hook_cmd = "sleep 1".to_string();
-                env.hooks = Some(HooksDef {
-                    post: Some(vec![hook_cmd]),
-                });
-            }
-        }
-
-        storage_service::save_config(&config).expect("save config");
-
-        let started = std::time::Instant::now();
-        let result = apply_environment_flow(
-            "default".to_string(),
-            "dev".to_string(),
-            "persistent".to_string(),
-        )
-        .expect("apply config");
-        let elapsed = started.elapsed();
-
-        assert_eq!(result.summary.total, 2);
-        assert_eq!(result.summary.success, 2);
+        let result =
+            apply_environment_flow("default".into(), "dev".into(), "persistent".into()).unwrap();
         assert!(result.hook_results.is_empty());
-        assert!(
-            elapsed.as_millis() < 500,
-            "apply should not block on hook execution, elapsed={}ms",
-            elapsed.as_millis()
-        );
+        SYSTEM.with_borrow(|system| assert_eq!(system.hook_workers.len(), 1));
+        // Only a background dispatcher can receive this signal after apply has returned.
+        release.send(()).expect("hook did not wait for release");
+        assert_eq!(recorded_hooks(), ["echo clicky hook"]);
+    }
+
+    #[test]
+    fn acceptance_hooks_dispatched_in_order() {
+        let _guard = DataDirGuard::new("hooks-order");
+        let mut config = sample_config();
+        let group = config.groups.get_mut("default").unwrap();
+        group.environments.get_mut("dev").unwrap().hooks = Some(HooksDef {
+            post: Some(vec!["echo first".into(), "echo second".into()]),
+        });
+        storage_service::save_config(&config).unwrap();
+
+        let result =
+            apply_environment_flow("default".into(), "dev".into(), "persistent".into()).unwrap();
+        assert!(result.hook_results.is_empty());
+        assert_eq!(recorded_hooks(), ["echo first", "echo second"]);
     }
 
     #[test]
     fn acceptance_hooks_skipped_when_env_unchanged() {
-        let _lock = test_lock();
         let _guard = DataDirGuard::new("hooks-unchanged");
 
         let config = sample_config();
@@ -1057,6 +970,7 @@ mod tests {
         assert_eq!(first.summary.total, 2);
         assert_eq!(first.summary.success, 2);
         assert!(first.hook_results.is_empty());
+        assert_eq!(recorded_hooks().len(), 1);
 
         let second = apply_environment_flow(
             "default".to_string(),
@@ -1066,97 +980,129 @@ mod tests {
         .expect("second apply");
         assert_eq!(second.summary.changed, 0);
         assert!(second.hook_results.is_empty());
+        assert_eq!(recorded_hooks().len(), 1);
     }
 
     #[test]
-    fn acceptance_idea_env_snapshot_written_and_updated() {
-        let _lock = test_lock();
-        let _guard = DataDirGuard::new("idea-env");
+    fn acceptance_p26_preview_apply_detection_hooks_and_idea_snapshot() {
+        let guard = DataDirGuard::new("clicky-p26");
+        let data = guard.root.path().join(".clicky");
+        let db = data.join("environments.db");
+        let idea = data.join("env/idea/current.env");
+        assert_eq!(storage_service::db_path().unwrap(), db);
+        let config = p26_config();
+        storage_service::save_config(&config).unwrap();
+        assert!(db.is_file());
+        let active = |group: &str| detect_active_environments(group.into()).unwrap();
+        let apply = |group: &str, env: &str| {
+            apply_environment_flow(group.into(), env.into(), "persistent".into()).unwrap()
+        };
+        let snapshot = || fs::read_to_string(&idea).unwrap();
+        let check_snapshot = |env: &str| {
+            let contents = snapshot();
+            let mut actual = contents
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect::<Vec<_>>();
+            let mut expected = config.groups["api"].environments[env]
+                .variables
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>();
+            // Preserve duplicate lines so an old value cannot be hidden by a later assignment.
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        };
 
-        let mut dev_vars = HashMap::new();
-        dev_vars.insert(
-            "CLICKY_TEST_API_URL".to_string(),
-            "https://dev.example".to_string(),
-        );
-        dev_vars.insert("CLICKY_TEST_TOKEN".to_string(), "token-123".to_string());
+        assert!(active("api").is_empty());
+        assert_eq!(apply("worker", "dev").summary.success, 1);
+        let dev = apply("api", "dev");
+        assert_eq!((dev.summary.success, dev.summary.changed), (2, 2));
+        assert_eq!(active("api"), ["dev"]);
+        assert_eq!(active("worker"), ["dev"]);
+        check_snapshot("dev");
+        let before_preview = snapshot();
+        assert_eq!(recorded_hooks(), ["echo p26-api-dev"]);
 
-        let mut sit_vars = HashMap::new();
-        sit_vars.insert(
-            "CLICKY_TEST_API_URL".to_string(),
-            "https://sit.example".to_string(),
-        );
-        sit_vars.insert("CLICKY_TEST_TOKEN".to_string(), "token-456".to_string());
+        let draft = get_environment_variables("api".into(), "sit".into()).unwrap();
+        assert_eq!(draft, config.groups["api"].environments["sit"].variables);
+        assert_eq!(active("api"), ["dev"]);
+        assert_eq!(active("worker"), ["dev"]);
+        assert_eq!(snapshot(), before_preview);
+        SYSTEM.with_borrow(|system| assert_eq!(system.notifications, 2));
+        assert_eq!(recorded_hooks(), ["echo p26-api-dev"]);
 
-        let mut environments = HashMap::new();
-        environments.insert(
-            "dev".to_string(),
-            EnvDef {
-                description: Some("development".to_string()),
-                variables: dev_vars,
-                hooks: None,
-            },
-        );
-        environments.insert(
-            "sit".to_string(),
-            EnvDef {
-                description: Some("system integration test".to_string()),
-                variables: sit_vars,
-                hooks: None,
-            },
-        );
+        let sit = apply("api", "sit");
+        assert_eq!((sit.summary.success, sit.summary.changed), (2, 2));
+        assert_eq!(active("api"), ["sit"]);
+        assert_eq!(active("worker"), ["dev"]);
+        check_snapshot("sit");
+        let after_apply = snapshot();
+        SYSTEM.with_borrow(|system| assert_eq!(system.notifications, 3));
+        assert_eq!(recorded_hooks(), ["echo p26-api-dev", "echo p26-api-sit"]);
 
-        let mut groups = HashMap::new();
-        groups.insert(
-            "default".to_string(),
-            GroupDef {
-                description: Some("default group".to_string()),
-                environments,
-            },
+        let unchanged = apply("api", "sit");
+        assert_eq!(
+            (unchanged.summary.success, unchanged.summary.changed),
+            (2, 0)
         );
+        assert_eq!(active("api"), ["sit"]);
+        assert_eq!(active("worker"), ["dev"]);
+        assert_eq!(snapshot(), after_apply);
+        SYSTEM.with_borrow(|system| assert_eq!(system.notifications, 4));
+        assert_eq!(recorded_hooks(), ["echo p26-api-dev", "echo p26-api-sit"]);
+    }
 
-        storage_service::save_config(&ConfigFile {
-            groups,
-            environments: HashMap::new(),
+    #[test]
+    fn acceptance_p26_yaml_roundtrip_preserves_groups_variables_and_hooks() {
+        let guard = DataDirGuard::new("clicky-p26-yaml");
+        let config = p26_config();
+        storage_service::save_config(&config).unwrap();
+        let path = guard.root.path().join("export.yaml").display().to_string();
+        let export = export_config_flow(ExportRequest {
+            output_path: path.clone(),
+            group_names: vec![],
         })
-        .expect("save config");
-
-        let result = apply_environment_flow(
-            "default".to_string(),
-            "dev".to_string(),
-            "persistent".to_string(),
-        )
-        .expect("apply dev");
-        assert_eq!(result.summary.success, 2);
-
-        let idea_env_file = storage_service::db_path()
-            .expect("resolve db path")
-            .parent()
-            .expect("resolve clicky data dir")
-            .join("env")
-            .join("idea")
-            .join("current.env");
-
-        let first = fs::read_to_string(&idea_env_file).expect("read idea env file");
-        assert!(first.contains("CLICKY_TEST_API_URL=https://dev.example"));
-        assert!(first.contains("CLICKY_TEST_TOKEN=token-123"));
-
-        let result = apply_environment_flow(
-            "default".to_string(),
-            "sit".to_string(),
-            "persistent".to_string(),
-        )
-        .expect("apply sit");
-        assert_eq!(result.summary.success, 2);
-
-        let second = fs::read_to_string(&idea_env_file).expect("read updated idea env file");
-        assert!(second.contains("CLICKY_TEST_API_URL=https://sit.example"));
-        assert!(second.contains("CLICKY_TEST_TOKEN=token-456"));
-        assert!(!second.contains("https://dev.example"));
+        .unwrap();
+        assert_eq!(
+            (export.groups, export.environments, export.variables),
+            (2, 4, 6)
+        );
+        for group in ["api", "worker"] {
+            delete_group(group.into()).unwrap();
+        }
+        let request = |dry_run| ImportRequest {
+            input_path: path.clone(),
+            target_mode: ImportTargetMode::KeepGroups,
+            target_group: None,
+            conflict_strategy: ImportConflictStrategy::SkipExisting,
+            dry_run,
+        };
+        let preview = preview_import_config_flow(request(true)).unwrap();
+        assert_eq!(
+            (preview.groups_added, preview.envs_added, preview.vars_added),
+            (2, 4, 6)
+        );
+        assert!(list_groups().unwrap().is_empty());
+        let imported = import_config_flow(request(false)).unwrap();
+        assert_eq!(
+            (
+                imported.groups_added,
+                imported.envs_added,
+                imported.vars_added
+            ),
+            (2, 4, 6)
+        );
+        assert_eq!(
+            serde_json::to_value(storage_service::load_config().unwrap()).unwrap(),
+            serde_json::to_value(config).unwrap()
+        );
+        assert!(recorded_hooks().is_empty());
     }
 
     #[test]
     fn acceptance_idea_env_snapshot_skips_unchanged_write() {
-        let _lock = test_lock();
         let _guard = DataDirGuard::new("idea-env-skip");
 
         let items = vec![
@@ -1178,7 +1124,6 @@ mod tests {
 
     #[test]
     fn acceptance_apply_timing_probe_many_vars() {
-        let _lock = test_lock();
         let _guard = DataDirGuard::new("timing-probe");
 
         let mut variables = HashMap::new();
@@ -1226,16 +1171,13 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn acceptance_windows_apply_and_detect() {
-        let _lock = test_lock();
         let _guard = DataDirGuard::new("windows-apply");
 
         let key = format!("CLICKY_TEST_ENV_{}_A", std::process::id());
-        let value = format!("value-{}", unique_temp_dir("windows-key").display());
-        cleanup_registry_values(std::slice::from_ref(&key));
-        std::env::remove_var(&key);
+        let value = "dummy-windows".to_string();
 
         let mut variables = HashMap::new();
-        variables.insert(key.clone(), value.clone());
+        variables.insert(key, value);
 
         let mut environments = HashMap::new();
         environments.insert(
@@ -1281,8 +1223,5 @@ mod tests {
         let capabilities = get_runtime_capabilities();
         assert_eq!(capabilities.platform, "windows");
         assert!(capabilities.apply_scope_hint.contains("新开进程"));
-
-        cleanup_registry_values(std::slice::from_ref(&key));
-        std::env::remove_var(&key);
     }
 }
