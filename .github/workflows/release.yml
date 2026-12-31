@@ -98,7 +98,7 @@ jobs:
           rules="$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '.protection_rules | length')"
           [[ "$rules" =~ ^[1-9][0-9]*$ ]] || { echo 'The release environment has no configured protection rules.' >&2; exit 1; }
 
-      - name: Validate protected release inputs
+      - name: Checkout
         uses: actions/checkout@v4
         with:
           persist-credentials: false
