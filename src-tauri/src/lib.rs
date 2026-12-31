@@ -165,6 +165,16 @@ pub fn current_recent_env(state: &AppRuntimeState) -> Option<EnvSelection> {
     state.recent_at(0)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn updater_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry, tauri_plugin_updater::Config> {
+    match option_env!("TAURI_UPDATER_PUBLIC_KEY") {
+        Some(public_key) if !public_key.is_empty() => tauri_plugin_updater::Builder::new()
+            .pubkey(public_key)
+            .build(),
+        _ => tauri_plugin_updater::Builder::new().build(),
+    }
+}
+
 /// Creates local storage on first launch and imports legacy YAML when available.
 fn init_storage() -> Result<(), String> {
     let path = storage_service::db_path()?;
@@ -210,11 +220,17 @@ pub fn run() {
         error!("storage initialization failed: {}", e);
     }
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(AppRuntimeState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let builder = builder
+        .plugin(tauri_plugin_process::init())
+        .plugin(updater_plugin());
+
+    builder
         .setup(|app| {
             let state = app.state::<AppRuntimeState>();
             let _ = state.load_from_disk();

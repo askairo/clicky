@@ -9,6 +9,7 @@ clicky is a cross-platform desktop app inspired by SwitchHosts. It focuses on gr
 ## Current Status
 
 - Windows and macOS support
+- In-app updates are intended for users installed from macOS DMG or Windows NSIS; Homebrew and MSI update behavior is outside this release scope
 - Desktop app built with Tauri and React
 - Layered frontend architecture: `ui / appservice / service / domain / utils`
 - Environment-variable configuration management and one-click apply
@@ -22,6 +23,7 @@ clicky is a cross-platform desktop app inspired by SwitchHosts. It focuses on gr
 
 - Windows: download `.exe` or `.msi`
 - macOS: download `.dmg`
+- In-app updates are limited to DMG-installed macOS builds and NSIS-installed Windows builds
 - Releases: <https://github.com/askairo/clicky/releases>
 
 ### Option 2: Homebrew on macOS

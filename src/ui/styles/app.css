@@ -146,6 +146,8 @@ nav { height: 70px; gap: 20px; }
 }
 .tab[aria-current] { color: var(--primary); border-color: currentColor; font-weight: 650; }
 .tab:focus-visible { outline-offset: -3px; }
+.update-entry { border: 0; background: transparent; color: var(--primary); font-size: 12px; }
+.update-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--primary); }
 .theme-control { margin-left: auto; gap: 2px; }
 main { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; min-width: 0; }
 .summary-band { gap: 14px; min-height: 110px; }
@@ -339,6 +341,18 @@ dialog {
 dialog::backdrop { background: #14291f55; backdrop-filter: blur(2px); }
 .io-modal { width: min(690px, 94vw); }
 .settings-body { padding: 20px; }
+.update-panel { padding: 18px 20px; border-bottom: 1px solid var(--border); }
+.update-heading, .update-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.update-heading .muted { margin-left: auto; }
+.update-panel > p { margin-top: 7px; }
+.update-card { margin-top: 14px; padding: 13px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+.update-notes { margin-top: 7px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.update-progress { display: grid; gap: 6px; margin-top: 12px; font-size: 12px; }
+.update-progress progress { width: 100%; accent-color: var(--primary); }
+.update-ready { color: var(--primary); }
+.update-warning, .update-error { margin-top: 10px; color: var(--warn); }
+.update-actions { margin-top: 12px; }
+.update-check { margin-top: 10px; }
 .settings-body small { margin-left: auto; }
 .settings-body p, .io-modal-header p { color: var(--muted); font-size: 13px; margin-top: 8px; }
 .modal-status { padding: 10px 14px; font-size: 13px; background: var(--bg); }

@@ -2,6 +2,16 @@
 
 ## 中文
 
+### 应用内更新（P31）
+
+- 客户端 updater 使用 Tauri updater，签名验签保持启用；Release 受保护 environment 名称为 `release`。
+- environment variables：`TAURI_UPDATER_PUBLIC_KEY`、`TAURI_UPDATER_ENDPOINT`。endpoint 必须指向本仓库 stable Release 的 `latest.json` 资产。
+- environment secrets：`TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥只在 release job 的进程环境中提供，不写入代码、仓库文件或普通变量。
+- release workflow 只构建 macOS DMG 与 updater `.app.tar.gz`，以及 Windows NSIS installer 与 updater `.nsis.zip`。Homebrew 和 MSI 不承诺应用内升级。
+- workflow 先校验 updater 资产签名、平台清单与资产完整性，再创建 draft Release；从 draft 回读远端资产并逐项比对后才转为 stable。
+- GitHub `release` environment、变量、secret、保护规则及 endpoint 尚须由仓库管理员配置并现场核验。缺少任何必需项时 release workflow 应失败关闭；本仓库不保存或生成真实 updater 私钥。
+- 应先在隔离环境完成 DMG 与 NSIS 连续版本升级验收，记录失败恢复后，才可声称 P31 验收完成。
+
 ### 目标
 
 clicky 的发布策略分成两层：

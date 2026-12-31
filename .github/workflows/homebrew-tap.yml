@@ -14,8 +14,9 @@ permissions:
 
 jobs:
   update-tap:
-    if: |
-      github.event_name == 'workflow_dispatch' || github.event_name == 'release'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'release' && !contains(github.event.release.body, '<!-- P31_HOMEBREW_EXCLUDED -->'))
     runs-on: ubuntu-latest
     env:
       TAP_REPO: askairo/homebrew-tap
