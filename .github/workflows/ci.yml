@@ -35,6 +35,14 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust dependencies on macOS
+        if: runner.os == 'macOS'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: validate-debug
+          cache-bin: false
+
       - name: Install frontend dependencies
         run: npm ci
 
@@ -116,6 +124,14 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies on macOS
+        if: runner.os == 'macOS'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: bundle-release
+          cache-bin: false
 
       - name: Install frontend dependencies
         run: npm ci
