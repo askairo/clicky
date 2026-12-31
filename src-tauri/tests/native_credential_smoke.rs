@@ -65,7 +65,7 @@ mod mac_fixture {
         let suffix = home
             .file_name()?
             .to_str()?
-            .strip_prefix("clicky-native-home.")?;
+            .strip_prefix("p30-native-home.")?;
         if !temp.is_absolute()
             || home.parent()? != temp
             || suffix.is_empty()
@@ -101,45 +101,16 @@ mod mac_fixture {
     extern "C" {
         fn getuid() -> u32;
         fn geteuid() -> u32;
-        fn getgroups(count: i32, groups: *mut u32) -> i32;
-        fn getaudit_addr(info: *mut Audit, size: i32) -> i32;
     }
 
-    // Darwin <bsm/audit.h>, auditinfo_addr.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Audit {
-        uid: u32,
-        mask: [u32; 2],
-        terminal: [u32; 6],
-        session: u32,
-        flags: u64,
-    }
-
-    fn number(key: &str) -> u32 {
-        std::env::var(key)
-            .expect("missing login identity")
-            .parse()
-            .unwrap()
-    }
-
-    fn session_ok() -> bool {
-        let uid = number("CLICKY_TEST_UID");
-        let mut audit = Audit::default();
-        let mut groups = [0u32; 64];
-        let count = unsafe { getgroups(groups.len() as i32, groups.as_mut_ptr()) };
-        (100000..1000000).contains(&uid)
-            && uid != number("CLICKY_RUNNER_UID")
-            && unsafe { getuid() == uid && geteuid() == uid }
-            && count > 0
-            && count <= groups.len() as i32
-            && !groups[..count as usize].iter().any(|g| matches!(g, 0 | 80))
-            && unsafe { getaudit_addr(&mut audit, std::mem::size_of::<Audit>() as i32) == 0 }
-            && audit.uid == uid
-            && !matches!(audit.session, 0 | u32::MAX)
-            && audit.session == number("CLICKY_AUDIT_SESSION")
-            && audit.session != number("CLICKY_RUNNER_SESSION")
-            && audit.flags & 0x1000 == 0 // no remote session
+    fn identity_ok() -> bool {
+        let Ok(expected) = std::env::var("CLICKY_EXPECTED_UID") else {
+            return false;
+        };
+        let Ok(expected) = expected.parse::<u32>() else {
+            return false;
+        };
+        unsafe { expected != 0 && getuid() == expected && geteuid() == expected }
     }
 
     fn file_id(path: &Path) -> Option<String> {
@@ -226,7 +197,7 @@ mod mac_fixture {
 
     impl Login {
         pub(super) fn valid(&self) -> bool {
-            session_ok()
+            identity_ok()
                 && directories_ok(&self.home)
                 && self
                     .held
@@ -306,7 +277,7 @@ mod mac_fixture {
             if self.valid() {
                 return !seed || (self.verify_marker(&self.pin) && self.valid());
             }
-            if !session_ok()
+            if !identity_ok()
                 || !directories_ok(&self.home)
                 || dirs::home_dir().as_ref() != Some(&self.home)
             {
@@ -319,7 +290,7 @@ mod mac_fixture {
             }) else {
                 return false;
             };
-            if !session_ok() || !directories_ok(&self.home) {
+            if !identity_ok() || !directories_ok(&self.home) {
                 return false;
             }
             self.pin = pin;
@@ -359,24 +330,20 @@ mod mac_fixture {
         assert!(
             std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
                 && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
-                && session_ok(),
-            "requires isolated hosted login"
+                && identity_ok(),
+            "requires a non-root hosted runner"
         );
-        let temp = PathBuf::from(std::env::var_os("RUNNER_TEMP").expect("missing runner temp"));
+        let temp = PathBuf::from(std::env::var_os("RUNNER_TEMP").expect("missing runner temp"))
+            .canonicalize()
+            .expect("unavailable runner temp");
         let home = PathBuf::from(std::env::var_os("HOME").expect("missing fixture HOME"));
         assert!(
             home.parent() == Some(temp.as_path())
-                && temp.parent() == Some(Path::new("/private/tmp"))
-                && temp
-                    .file_name()
-                    .unwrap()
-                    .as_encoded_bytes()
-                    .starts_with(b"clicky-session.")
                 && home
                     .file_name()
                     .unwrap()
                     .as_encoded_bytes()
-                    .starts_with(b"clicky-native-home.clicky")
+                    .starts_with(b"p30-native-home.")
                 && home.canonicalize().as_ref().ok() == Some(&home)
                 && dirs::home_dir().as_ref() == Some(&home)
                 && directories_ok(&home),
@@ -472,7 +439,7 @@ mod mac_fixture {
         let mut marker = [0u8; 108];
         std::io::stdin().read_exact(&mut marker).unwrap();
         let verify = || {
-            assert!(session_ok() && directories_ok(&home));
+            assert!(identity_ok() && directories_ok(&home));
             verified_path(&temp, &home, &pin).expect("unverified candidate")
         };
         let path = CString::new(verify().as_os_str().as_bytes()).unwrap();
@@ -587,7 +554,7 @@ mod mac_fixture {
         use std::fs::{self, Permissions};
         use std::os::unix::fs::{symlink, PermissionsExt};
         let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("clicky-native-home.abcdefgh");
+        let home = root.path().join("p30-native-home.abcdefgh");
         let library = home.join("Library");
         let keys = library.join("Keychains");
         fs::create_dir_all(&keys).unwrap();

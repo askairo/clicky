@@ -74,10 +74,10 @@ jobs:
         if: runner.os == 'macOS' && (github.event_name != 'pull_request' || github.event.number != 1)
         shell: bash
         run: |
-          echo '::notice::macOS native credentials were not tested. Dedicated login is restricted to PR 1.'
+          echo '::notice::macOS native credentials were not tested. The isolated hosted-runner smoke is restricted to PR 1.'
           echo 'macOS native credentials **not verified** (outside PR 1).' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Native credential smoke (dedicated macOS login)
+      - name: Native credential smoke (isolated HOME, existing runner)
         if: runner.os == 'macOS' && github.event_name == 'pull_request' && github.event.number == 1
         working-directory: src-tauri
         timeout-minutes: 10
@@ -92,11 +92,11 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$CLICKY_TRUSTED_PR" == true && "$UID" != 0 && "$EUID" != 0 ]] || {
-            echo '::error::Dedicated login requires the trusted hosted PR. Native smoke blocked.'
+            echo '::error::Isolated native smoke requires the trusted hosted PR and a non-root runner.'
             exit 1
           }
           python3 -IB ../.github/scripts/macos_native_smoke.py --self-test
-          exec python3 -IB ../.github/scripts/macos_native_smoke.py --hosted
+          exec python3 -IB ../.github/scripts/macos_native_smoke.py
 
   bundle:
     name: "Bundle (${{ matrix.os }}: ${{ matrix.bundles }})"

@@ -37,7 +37,7 @@ If site metadata and the native store no longer agree, leave the native store in
 
 ## Native credential-store validation boundary
 
-The checked-in Rust unit tests use an in-memory credential adapter and synthetic values. The CI workflow is configured to run the Windows native smoke test in fresh hosted runner storage and the macOS native smoke test with a temporary `HOME` and login keychain. The hosted runs and their results remain unverified until CI passes. Local Rust tests keep `CLICKY_NATIVE_CREDENTIAL_SMOKE` unset, so they do not opt in to native credential-store operations. Do not enable such a test on a developer workstation.
+The checked-in Rust unit tests use an in-memory credential adapter and synthetic values. The CI workflow runs the Windows native smoke test in fresh hosted runner storage. On macOS, the trusted hosted PR smoke uses the existing non-root runner identity, a per-run private temporary `HOME`, and a disposable `login.keychain-db` created inside that `HOME`; it does not create or switch to another OS account or login session. The smoke exercises the production Security.framework vault with UUID-scoped synthetic entries and verifies cleanup before the temporary `HOME` is removed. Hosted results remain unverified until CI passes. Local Rust tests keep `CLICKY_NATIVE_CREDENTIAL_SMOKE` unset, so they do not opt in to native credential-store operations. Do not enable such a test on a developer workstation.
 
 ## Synthetic rehearsal
 
