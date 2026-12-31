@@ -21,31 +21,35 @@ const initial: UpdaterState = {
   installing: false, ready: false, downloaded: 0, total: null, error: "", versionNotice: "",
 };
 
-export function useUpdater() {
+export function useUpdater(supportedOverride?: boolean) {
   const [state, setState] = useState(initial);
   const updateRef = useRef<Update | null>(null);
   const mounted = useRef(true);
-  const checking = useRef(false);
-  const installing = useRef(false);
-  const nativeUpdaterAvailable = isTauri() && !navigator.userAgent.includes("Node.js") &&
-    /Macintosh|Mac OS X|Windows NT/i.test(navigator.userAgent);
+  const operationRef = useRef<"check" | "download" | "install" | null>(null);
+  const nativeUpdaterAvailable = supportedOverride ?? (isTauri() && !navigator.userAgent.includes("Node.js") &&
+    /Macintosh|Mac OS X|Windows NT/i.test(navigator.userAgent));
 
   const checkUpdate = useCallback(async () => {
-    if (checking.current) return;
-    checking.current = true;
-    setState((current) => ({ ...current, checking: true, error: "" }));
+    if (operationRef.current !== null) return;
+    operationRef.current = "check";
+    const previous = updateRef.current;
+    updateRef.current = null;
+    setState((current) => ({
+      ...current, update: null, checking: true, downloading: false,
+      installing: false, ready: false, downloaded: 0, total: null, error: "",
+    }));
     try {
+      if (previous) await previous.close();
       const current = await getVersion();
       const update = await check({ timeout: 20_000 });
       if (!mounted.current) {
         await update?.close();
         return;
       }
-      const previous = updateRef.current;
       updateRef.current = update;
-      if (previous && previous !== update) await previous.close();
       setState((existing) => ({ ...existing, current, update, checking: false, downloading: false, ready: false, downloaded: 0, total: null, error: "" }));
       if (!update) return;
+      operationRef.current = "download";
       setState((existing) => ({ ...existing, downloading: true }));
       let downloaded = 0;
       await update.download((event: DownloadEvent) => {
@@ -59,9 +63,12 @@ export function useUpdater() {
       }, { timeout: 10 * 60_000 });
       if (mounted.current) setState((existing) => ({ ...existing, downloading: false, ready: true }));
     } catch (error) {
-      if (mounted.current) setState((existing) => ({ ...existing, checking: false, downloading: false, ready: false, error: String(error) }));
+      const failedUpdate = updateRef.current;
+      updateRef.current = null;
+      if (failedUpdate) await failedUpdate.close().catch(() => undefined);
+      if (mounted.current) setState((existing) => ({ ...existing, update: null, checking: false, downloading: false, ready: false, error: String(error) }));
     } finally {
-      checking.current = false;
+      operationRef.current = null;
       if (mounted.current) setState((existing) => ({ ...existing, checking: false }));
     }
   }, []);
@@ -93,18 +100,29 @@ export function useUpdater() {
 
   const installUpdate = async () => {
     const update = updateRef.current;
-    if (!update || !state.ready || installing.current) return;
-    installing.current = true;
-    localStorage.setItem("p31.pending-update-version", update.version);
+    if (!update || operationRef.current !== null || state.checking || state.downloading || !state.ready) return;
+    operationRef.current = "install";
+    try {
+      localStorage.setItem("p31.pending-update-version", update.version);
+    } catch {
+      operationRef.current = null;
+      setState((existing) => ({ ...existing, error: "无法保存更新恢复状态，请检查应用数据目录权限。" }));
+      return;
+    }
     setState((existing) => ({ ...existing, installing: true, error: "" }));
     try {
       await update.install();
+      updateRef.current = null;
+      setState((existing) => ({ ...existing, update: null, ready: false }));
       const { relaunch } = await import("@tauri-apps/plugin-process");
       await relaunch();
     } catch (error) {
-      installing.current = false;
+      if (updateRef.current === update) updateRef.current = null;
       localStorage.removeItem("p31.pending-update-version");
-      setState((existing) => ({ ...existing, installing: false, error: `更新安装失败，可继续使用当前版本并重试：${String(error)}` }));
+      await update.close().catch(() => undefined);
+      setState((existing) => ({ ...existing, update: null, ready: false, installing: false, error: `更新安装失败，可继续使用当前版本并重试：${String(error)}` }));
+    } finally {
+      operationRef.current = null;
     }
   };
 
@@ -137,7 +155,7 @@ export default function UpdatePanel({ updater, hasUnsavedChanges, saving, onSave
         {hasUnsavedChanges && <button type="button" className="save-action" disabled={saving || !state.ready} onClick={() => void onSaveChanges()}>
           {saving ? "保存中…" : "保存修改"}
         </button>}
-        <button type="button" className="save-action" disabled={!state.ready || state.installing || hasUnsavedChanges || saving} onClick={() => void installUpdate()}>
+        <button type="button" className="save-action" disabled={!state.ready || state.checking || state.downloading || state.installing || hasUnsavedChanges || saving} onClick={() => void installUpdate()}>
           {state.installing ? "正在更新…" : "更新并重启"}
         </button>
         {state.error && <button type="button" className="ghost-action" disabled={state.checking} onClick={() => void checkUpdate()}>重试</button>}
@@ -149,7 +167,7 @@ export default function UpdatePanel({ updater, hasUnsavedChanges, saving, onSave
       <p>更新检查或下载失败，当前版本仍可使用。请检查网络或系统权限后重试。</p>
       <button type="button" className="ghost-action" disabled={state.checking} onClick={() => void checkUpdate()}>重试</button>
     </div>}
-    <button type="button" className="ghost-action update-check" disabled={!updater.supported || state.checking || state.downloading} onClick={() => void checkUpdate()}>
+    <button type="button" className="ghost-action update-check" disabled={!updater.supported || state.checking || state.downloading || state.installing} onClick={() => void checkUpdate()}>
       {state.checking ? "检查中…" : "手动检查更新"}
     </button>
   </section>;

@@ -103,6 +103,65 @@ async function renderPage(t, overrides = {}) {
   return { groups, active, overrides, calls, requests, find, text, click, edit };
 }
 
+async function renderUpdater(t, pendingCheck) {
+  const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
+  document.oninput = null;
+  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+  const localStorageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const storage = new Map();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key) => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, String(value)),
+    removeItem: (key) => storage.delete(key),
+  } });
+  t.after(() => {
+    if (localStorageDescriptor) Object.defineProperty(globalThis, "localStorage", localStorageDescriptor);
+    else delete globalThis.localStorage;
+  });
+  const vite = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { default: UpdatePanel, useUpdater } = await vite.ssrLoadModule("/src/ui/pages/UpdatePanel.tsx");
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.getElementById("root"));
+  const calls = [];
+  let checks = 0;
+  let staleInstallUpdate;
+  const metadata = (rid, version) => ({ rid, version, currentVersion: "0.1.7", body: "notes", rawJson: {} });
+  mockIPC((command, args) => {
+    calls.push({ command, args });
+    if (command === "plugin:app|version") return "0.1.7";
+    if (command === "plugin:updater|check") {
+      checks += 1;
+      return checks === 1 ? metadata(11, "0.1.8") : pendingCheck.promise;
+    }
+    if (command === "plugin:updater|download") return 101 + checks;
+    if (command === "plugin:resources|close") return null;
+    return null;
+  });
+  function Harness() {
+    const updater = useUpdater(true);
+    if (updater.state.ready && !staleInstallUpdate) staleInstallUpdate = updater.installUpdate;
+    return createElement(UpdatePanel, {
+      updater,
+      hasUnsavedChanges: false,
+      saving: false,
+      onSaveChanges: async () => {},
+    });
+  }
+  t.after(async () => {
+    await act(async () => root.unmount());
+    clearMocks();
+  });
+  await act(async () => root.render(createElement(Harness)));
+  const find = (selector) => document.querySelector(selector);
+  const flush = async () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  return { calls, find, flush, get checks() { return checks; }, get staleInstallUpdate() { return staleInstallUpdate; } };
+}
+
 const title = ".summary-band h1";
 const status = ".app-footer [role=status]";
 const actionFeedback = '.app-footer [aria-label="操作结果"]';
@@ -111,6 +170,33 @@ const selected = '[aria-label="环境"] [aria-pressed="true"] strong';
 const activated = ".nav-item .state-dot + strong";
 const token = 'input[aria-label="变量值 1"]';
 const url = 'input[aria-label="变量值 2"]';
+
+test("Updater clears ready state and rejects a stale install while rechecking", async (t) => {
+  const pendingCheck = deferred();
+  const updaterTest = await renderUpdater(t, pendingCheck);
+  const { calls, find, flush } = updaterTest;
+  for (let attempt = 0; attempt < 20 && !find(".update-ready"); attempt += 1) await flush();
+  assert.match(find(".update-card").textContent, /更新包已下载并通过签名验证/);
+  assert.equal(updaterTest.checks, 1);
+  assert.equal(typeof updaterTest.staleInstallUpdate, "function");
+  const staleInstallButton = [...find(".update-panel").querySelectorAll("button")]
+    .find((button) => button.textContent === "更新并重启");
+  assert.ok(staleInstallButton);
+
+  await act(async () => find(".update-check").click());
+  for (let attempt = 0; attempt < 20 && updaterTest.checks < 2; attempt += 1) await flush();
+  assert.equal(updaterTest.checks, 2);
+  assert.equal(find(".update-panel button.save-action"), null);
+  await act(async () => updaterTest.staleInstallUpdate());
+  assert.equal(calls.filter(({ command }) => command === "plugin:updater|download").length, 1);
+  await act(async () => staleInstallButton.click());
+  assert.equal(calls.filter(({ command }) => command === "plugin:updater|install").length, 0);
+
+  pendingCheck.resolve({ rid: 12, version: "0.1.9", currentVersion: "0.1.7", body: "next", rawJson: {} });
+  for (let attempt = 0; attempt < 20 && calls.filter(({ command }) => command === "plugin:updater|download").length < 2; attempt += 1) await flush();
+  assert.equal(calls.filter(({ command }) => command === "plugin:updater|download").length, 2);
+  assert.equal(calls.filter(({ command }) => command === "plugin:updater|install").length, 0);
+});
 
 test("AppPage previews masked sit variables while dev stays active until Apply", async (t) => {
   const { groups, requests, find, text, click } = await renderPage(t);
