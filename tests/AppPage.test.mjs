@@ -108,7 +108,7 @@ async function renderPage(t, overrides = {}) {
   return { groups, active, overrides, calls, requests, find, text, click, edit };
 }
 
-async function renderUpdater(t, pendingCheck) {
+async function renderUpdater(t, { pendingCheck, pendingDownload, pendingInstall, configured = true } = {}) {
   const document = setupDom(t);
   const localStorageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const storage = new Map();
@@ -136,12 +136,14 @@ async function renderUpdater(t, pendingCheck) {
   const metadata = (rid, version) => ({ rid, version, currentVersion: "0.1.7", body: "notes", rawJson: {} });
   mockIPC((command, args) => {
     calls.push({ command, args });
+    if (command === "updater_configured") return configured;
     if (command === "plugin:app|version") return "0.1.7";
     if (command === "plugin:updater|check") {
       checks += 1;
       return checks === 1 ? metadata(11, "0.1.8") : pendingCheck.promise;
     }
-    if (command === "plugin:updater|download") return 101 + checks;
+    if (command === "plugin:updater|download") return pendingDownload?.promise ?? 101 + checks;
+    if (command === "plugin:updater|install") return pendingInstall?.promise;
     if (command === "plugin:resources|close") return null;
     return null;
   });
@@ -155,14 +157,15 @@ async function renderUpdater(t, pendingCheck) {
       onSaveChanges: async () => {},
     });
   }
+  const unmount = () => act(async () => root.unmount());
   t.after(async () => {
-    await act(async () => root.unmount());
+    await unmount();
     clearMocks();
   });
   await act(async () => root.render(createElement(Harness)));
   const find = (selector) => document.querySelector(selector);
   const flush = async () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-  return { calls, find, flush, get checks() { return checks; }, get staleInstallUpdate() { return staleInstallUpdate; } };
+  return { calls, find, flush, unmount, get checks() { return checks; }, get staleInstallUpdate() { return staleInstallUpdate; } };
 }
 
 const title = ".summary-band h1";
@@ -176,7 +179,7 @@ const url = 'input[aria-label="变量值 2"]';
 
 test("Updater clears ready state and rejects a stale install while rechecking", async (t) => {
   const pendingCheck = deferred();
-  const updaterTest = await renderUpdater(t, pendingCheck);
+  const updaterTest = await renderUpdater(t, { pendingCheck });
   const { calls, find, flush } = updaterTest;
   for (let attempt = 0; attempt < 20 && !find(".update-ready"); attempt += 1) await flush();
   assert.match(find(".update-card").textContent, /更新包已下载并通过签名验证/);
@@ -200,6 +203,43 @@ test("Updater clears ready state and rejects a stale install while rechecking", 
   assert.equal(calls.filter(({ command }) => command === "plugin:updater|download").length, 2);
   assert.equal(calls.filter(({ command }) => command === "plugin:updater|install").length, 0);
 });
+
+test("Updater skips automatic and manual checks without release configuration", async (t) => {
+  const { calls, find, flush } = await renderUpdater(t, { configured: false });
+  await flush();
+  assert.equal(calls.some(({ command }) => command === "updater_configured"), true);
+  assert.equal(find(".update-check").disabled, true);
+  assert.match(find(".update-warning").textContent, /未启用应用内更新/);
+  await act(async () => find(".update-check").click());
+  assert.equal(calls.some(({ command }) => command === "plugin:updater|check"), false);
+});
+
+for (const operation of ["download", "install"]) {
+  test(`Updater closes the resource only after ${operation} settles when unmounted`, async (t) => {
+    const pending = deferred();
+    const options = operation === "download" ? { pendingDownload: pending } : { pendingInstall: pending };
+    const updaterTest = await renderUpdater(t, options);
+    const { calls, find, flush, unmount } = updaterTest;
+    let installation;
+    if (operation === "install") {
+      for (let attempt = 0; attempt < 20 && !find(".update-card .update-ready"); attempt += 1) await flush();
+      const button = find(".update-card button.save-action");
+      assert.equal(button.disabled, false);
+      await act(async () => { installation = updaterTest.staleInstallUpdate(); });
+    }
+    const inFlight = () => calls.some(({ command }) => command === `plugin:updater|${operation}`);
+    for (let attempt = 0; attempt < 20 && !inFlight(); attempt += 1) await flush();
+    assert.equal(inFlight(), true);
+
+    await unmount();
+    const closed = () => calls.filter(({ command }) => command === "plugin:resources|close").map(({ args }) => args.rid);
+    assert.deepEqual(closed(), []);
+    pending.resolve(operation === "download" ? 102 : undefined);
+    await installation;
+    await flush();
+    assert.deepEqual(closed(), operation === "download" ? [102, 11] : [11]);
+  });
+}
 
 test("AppPage previews masked sit variables while dev stays active until Apply", async (t) => {
   const { groups, requests, find, text, click } = await renderPage(t);

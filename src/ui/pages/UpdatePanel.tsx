@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
 
 export type UpdaterState = {
@@ -23,23 +23,29 @@ const initial: UpdaterState = {
 
 export function useUpdater(supportedOverride?: boolean) {
   const [state, setState] = useState(initial);
+  const [configured, setConfigured] = useState(false);
   const updateRef = useRef<Update | null>(null);
   const mounted = useRef(true);
   const operationRef = useRef<"check" | "download" | "install" | null>(null);
-  const nativeUpdaterAvailable = supportedOverride ?? (isTauri() && !navigator.userAgent.includes("Node.js") &&
+  const nativeUpdaterPlatform = supportedOverride ?? (isTauri() && !navigator.userAgent.includes("Node.js") &&
     /Macintosh|Mac OS X|Windows NT/i.test(navigator.userAgent));
+  const nativeUpdaterAvailable = nativeUpdaterPlatform && configured;
+
+  const closeCurrentUpdate = useCallback(async () => {
+    const update = updateRef.current;
+    updateRef.current = null;
+    await update?.close().catch(() => undefined);
+  }, []);
 
   const checkUpdate = useCallback(async () => {
-    if (operationRef.current !== null) return;
+    if (!mounted.current || !nativeUpdaterAvailable || operationRef.current !== null) return;
     operationRef.current = "check";
-    const previous = updateRef.current;
-    updateRef.current = null;
     setState((current) => ({
       ...current, update: null, checking: true, downloading: false,
       installing: false, ready: false, downloaded: 0, total: null, error: "",
     }));
     try {
-      if (previous) await previous.close();
+      await closeCurrentUpdate();
       const current = await getVersion();
       const update = await check({ timeout: 20_000 });
       if (!mounted.current) {
@@ -63,20 +69,23 @@ export function useUpdater(supportedOverride?: boolean) {
       }, { timeout: 10 * 60_000 });
       if (mounted.current) setState((existing) => ({ ...existing, downloading: false, ready: true }));
     } catch (error) {
-      const failedUpdate = updateRef.current;
-      updateRef.current = null;
-      if (failedUpdate) await failedUpdate.close().catch(() => undefined);
+      await closeCurrentUpdate();
       if (mounted.current) setState((existing) => ({ ...existing, update: null, checking: false, downloading: false, ready: false, error: String(error) }));
     } finally {
+      if (!mounted.current) await closeCurrentUpdate();
       operationRef.current = null;
       if (mounted.current) setState((existing) => ({ ...existing, checking: false }));
     }
-  }, []);
+  }, [closeCurrentUpdate, nativeUpdaterAvailable]);
 
   useEffect(() => {
-    mounted.current = true;
-    if (!nativeUpdaterAvailable) return () => { mounted.current = false; };
+    if (!nativeUpdaterPlatform) return;
+    let active = true;
+    void invoke<boolean>("updater_configured").then((enabled) => {
+      if (active) setConfigured(enabled === true);
+    }).catch(() => undefined);
     void getVersion().then((current) => {
+      if (!active) return;
       const expected = localStorage.getItem("p31.pending-update-version");
       let versionNotice = "";
       if (expected && expected === current) {
@@ -87,20 +96,24 @@ export function useUpdater(supportedOverride?: boolean) {
       }
       setState((existing) => ({ ...existing, current, versionNotice }));
     }).catch(() => undefined);
-    void checkUpdate();
-    const timer = window.setInterval(() => void checkUpdate(), 6 * 60 * 60 * 1000);
+    return () => { active = false; };
+  }, [nativeUpdaterPlatform]);
+
+  useEffect(() => {
+    mounted.current = true;
+    if (nativeUpdaterAvailable) void checkUpdate();
+    const timer = nativeUpdaterAvailable ? window.setInterval(() => void checkUpdate(), 6 * 60 * 60 * 1000) : undefined;
     return () => {
       mounted.current = false;
-      window.clearInterval(timer);
-      const update = updateRef.current;
-      updateRef.current = null;
-      if (update) void update.close();
+      if (timer !== undefined) window.clearInterval(timer);
+      // An active operation owns the resource until its IPC call settles.
+      if (operationRef.current === null) void closeCurrentUpdate();
     };
-  }, [checkUpdate, nativeUpdaterAvailable]);
+  }, [checkUpdate, closeCurrentUpdate, nativeUpdaterAvailable]);
 
   const installUpdate = async () => {
     const update = updateRef.current;
-    if (!update || operationRef.current !== null || state.checking || state.downloading || !state.ready) return;
+    if (!mounted.current || !nativeUpdaterAvailable || !update || operationRef.current !== null || state.checking || state.downloading || !state.ready) return;
     operationRef.current = "install";
     try {
       localStorage.setItem("p31.pending-update-version", update.version);
@@ -112,16 +125,16 @@ export function useUpdater(supportedOverride?: boolean) {
     setState((existing) => ({ ...existing, installing: true, error: "" }));
     try {
       await update.install();
-      updateRef.current = null;
-      setState((existing) => ({ ...existing, update: null, ready: false }));
+      await closeCurrentUpdate();
+      if (mounted.current) setState((existing) => ({ ...existing, update: null, ready: false }));
       const { relaunch } = await import("@tauri-apps/plugin-process");
       await relaunch();
     } catch (error) {
-      if (updateRef.current === update) updateRef.current = null;
+      await closeCurrentUpdate();
       localStorage.removeItem("p31.pending-update-version");
-      await update.close().catch(() => undefined);
-      setState((existing) => ({ ...existing, update: null, ready: false, installing: false, error: `更新安装失败，可继续使用当前版本并重试：${String(error)}` }));
+      if (mounted.current) setState((existing) => ({ ...existing, update: null, ready: false, installing: false, error: `更新安装失败，可继续使用当前版本并重试：${String(error)}` }));
     } finally {
+      if (!mounted.current) await closeCurrentUpdate();
       operationRef.current = null;
     }
   };
@@ -141,7 +154,7 @@ export default function UpdatePanel({ updater, hasUnsavedChanges, saving, onSave
     <div className="update-heading"><h3>应用更新</h3><span className="muted">当前版本 {state.current}</span></div>
     <p className="muted">仅支持从 DMG 安装的 macOS 版本和 NSIS 安装的 Windows 版本。</p>
     {state.versionNotice && <p className={state.versionNotice.includes("未通过") ? "update-error" : "update-ready"} role="status">{state.versionNotice}</p>}
-    {!updater.supported && <p className="update-warning">此安装环境不在应用内更新支持范围内。</p>}
+    {!updater.supported && <p className="update-warning">此构建未启用应用内更新。</p>}
     {state.update && <div className="update-card">
       <strong>发现新版本 {state.update.version}</strong>
       {state.update.body && <p className="update-notes">{state.update.body}</p>}
@@ -161,7 +174,7 @@ export default function UpdatePanel({ updater, hasUnsavedChanges, saving, onSave
         {state.error && <button type="button" className="ghost-action" disabled={state.checking} onClick={() => void checkUpdate()}>重试</button>}
       </div>
     </div>}
-    {!state.update && !state.error && !state.checking && <p className="update-ready">已是最新版本。</p>}
+    {updater.supported && !state.update && !state.error && !state.checking && <p className="update-ready">已是最新版本。</p>}
     {state.checking && <p className="muted">正在检查 stable 版本…</p>}
     {state.error && <div className="update-error" role="alert">
       <p>更新检查或下载失败，当前版本仍可使用。请检查网络或系统权限后重试。</p>

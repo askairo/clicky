@@ -165,13 +165,23 @@ pub fn current_recent_env(state: &AppRuntimeState) -> Option<EnvSelection> {
     state.recent_at(0)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn updater_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry, tauri_plugin_updater::Config> {
-    match option_env!("TAURI_UPDATER_PUBLIC_KEY") {
-        Some(public_key) if !public_key.is_empty() => tauri_plugin_updater::Builder::new()
-            .pubkey(public_key)
-            .build(),
-        _ => tauri_plugin_updater::Builder::new().build(),
+#[tauri::command]
+fn updater_configured(app: tauri::AppHandle) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        app.config()
+            .plugins
+            .0
+            .get("updater")
+            .and_then(|config| {
+                serde_json::from_value::<tauri_plugin_updater::Config>(config.clone()).ok()
+            })
+            .is_some_and(|config| !config.pubkey.trim().is_empty() && !config.endpoints.is_empty())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+        false
     }
 }
 
@@ -228,7 +238,7 @@ pub fn run() {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let builder = builder
         .plugin(tauri_plugin_process::init())
-        .plugin(updater_plugin());
+        .plugin(tauri_plugin_updater::Builder::new().build());
 
     builder
         .setup(|app| {
@@ -264,6 +274,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            updater_configured,
             controller::commands::list_groups,
             controller::commands::create_group,
             controller::commands::rename_group,
