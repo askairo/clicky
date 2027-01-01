@@ -10,21 +10,26 @@ import { createServer } from "vite";
 
 const fixture = JSON.parse(await readFile(new URL("./fixtures/p26.json", import.meta.url), "utf8"));
 
-async function renderPage(t, overrides = {}) {
-  const { groups } = structuredClone(fixture);
+function setupDom(t) {
   const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
   // React DOM checks for oninput before choosing the native input event path.
   document.oninput = null;
-  // LinkeDOM has no native dialog. Focus trapping and Escape are checked in Chromium.
-  const dialog = Object.getPrototypeOf(document.createElement("dialog"));
-  dialog.showModal = function () { this.setAttribute("open", ""); };
-  dialog.close = function () { this.removeAttribute("open"); };
   Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
   if (!("navigator" in globalThis)) {
     // React DOM reads the global user agent during import, including on Node 20.
     globalThis.navigator = { userAgent: "Node.js" };
     t.after(() => { delete globalThis.navigator; });
   }
+  return document;
+}
+
+async function renderPage(t, overrides = {}) {
+  const { groups } = structuredClone(fixture);
+  const document = setupDom(t);
+  // LinkeDOM has no native dialog. Focus trapping and Escape are checked in Chromium.
+  const dialog = Object.getPrototypeOf(document.createElement("dialog"));
+  dialog.showModal = function () { this.setAttribute("open", ""); };
+  dialog.close = function () { this.removeAttribute("open"); };
   const vite = await createServer({
     configFile: false,
     server: { middlewareMode: true, hmr: false, ws: false, watch: null },
@@ -104,9 +109,7 @@ async function renderPage(t, overrides = {}) {
 }
 
 async function renderUpdater(t, pendingCheck) {
-  const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
-  document.oninput = null;
-  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+  const document = setupDom(t);
   const localStorageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const storage = new Map();
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
