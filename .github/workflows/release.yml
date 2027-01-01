@@ -22,7 +22,7 @@ jobs:
         include:
           - platform: macos
             runner: macos-latest
-            bundles: dmg
+            bundles: dmg,app
           - platform: windows
             runner: windows-latest
             bundles: nsis
@@ -75,6 +75,19 @@ jobs:
       - name: Collect platform assets
         run: node .github/scripts/collect_updater_assets.mjs ${{ matrix.platform }}
 
+      - name: Verify updater 2.14.1 signed-version compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          case '${{ matrix.platform }}' in
+            macos) archive="$(find release-assets/macos -maxdepth 1 -name '*.app.tar.gz' -type f -print -quit)" ;;
+            windows) archive="$(find release-assets/windows -maxdepth 1 -name '*.nsis.zip' -type f -print -quit)" ;;
+          esac
+          [[ -n "$archive" && -s "$archive" && -s "$archive.sig" ]] || { echo 'updater archive or signature is missing' >&2; exit 1; }
+          cargo run --locked --manifest-path .github/scripts/updater-signed-version-check/Cargo.toml -- \
+            "$archive" "$archive.sig" "$TAURI_UPDATER_PUBLIC_KEY" "$version"
+
       - name: Upload signed updater assets for release assembly
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -126,17 +139,22 @@ jobs:
           mv release-assets/updater-macos release-assets/macos
           mv release-assets/updater-windows release-assets/windows
 
-      - name: Verify each updater archive signature
+      - name: Verify each updater archive signature and signed version
         shell: bash
         run: |
           set -euo pipefail
           [[ -n "$TAURI_UPDATER_PUBLIC_KEY" && -n "$TAURI_UPDATER_ENDPOINT" ]] || {
             echo 'release environment is missing updater public key or endpoint' >&2; exit 1;
           }
-          cargo install minisign --locked
-          for signature in release-assets/macos/*.app.tar.gz.sig release-assets/windows/*.nsis.zip.sig; do
-            [[ -s "$signature" ]] || { echo "missing signature: $signature" >&2; exit 1; }
-            minisign -Vm "${signature%.sig}" -x "$signature" -P "$TAURI_UPDATER_PUBLIC_KEY"
+          version="${GITHUB_REF_NAME#v}"
+          for platform in macos windows; do
+            if [[ "$platform" == macos ]]; then suffix='.app.tar.gz'; else suffix='.nsis.zip'; fi
+            archive="$(find "release-assets/$platform" -maxdepth 1 -type f -name "*$suffix" -print -quit)"
+            [[ -n "$archive" && -s "$archive" && -s "$archive.sig" ]] || {
+              echo "missing or empty $platform updater archive/signature" >&2; exit 1;
+            }
+            cargo run --locked --manifest-path .github/scripts/updater-signed-version-check/Cargo.toml -- \
+              "$archive" "$archive.sig" "$TAURI_UPDATER_PUBLIC_KEY" "$version"
           done
 
       - name: Build and validate complete update manifest
@@ -166,8 +184,14 @@ jobs:
             [[ -f "$remote" ]] || { echo "missing remote release asset: $(basename "$asset")" >&2; exit 1; }
             cmp "$asset" "$remote"
           done < <(find release-assets/macos release-assets/windows -maxdepth 1 -type f -print; echo release-assets/latest.json)
-          for signature in release-assets/remote-check/*.app.tar.gz.sig release-assets/remote-check/*.nsis.zip.sig; do
-            minisign -Vm "${signature%.sig}" -x "$signature" -P "$TAURI_UPDATER_PUBLIC_KEY"
+          for platform in macos windows; do
+            if [[ "$platform" == macos ]]; then suffix='.app.tar.gz'; else suffix='.nsis.zip'; fi
+            archive="$(find release-assets/remote-check -maxdepth 1 -type f -name "*$suffix" -print -quit)"
+            [[ -n "$archive" && -s "$archive" && -s "$archive.sig" ]] || {
+              echo "missing remote $platform updater archive/signature" >&2; exit 1;
+            }
+            cargo run --locked --manifest-path .github/scripts/updater-signed-version-check/Cargo.toml -- \
+              "$archive" "$archive.sig" "$TAURI_UPDATER_PUBLIC_KEY" "${tag#v}"
           done
 
       - name: Publish stable Release only after remote asset verification
