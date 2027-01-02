@@ -1,51 +1,200 @@
-name: Release
+name: Signed Release
 
 on:
-  workflow_dispatch:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  build-and-release:
-    name: Build and Release (${{ matrix.platform }})
+  build:
+    name: Signed ${{ matrix.platform }} updater assets
+    runs-on: ${{ matrix.runner }}
+    environment: release
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: windows-latest
-            tauri_args: ""
-          - platform: macos-latest
-            tauri_args: ""
-    runs-on: ${{ matrix.platform }}
-
+          - platform: macos
+            runner: macos-latest
+            bundles: dmg,app
+          - platform: windows
+            runner: windows-latest
+            bundles: nsis
+    env:
+      TAURI_UPDATER_ENDPOINT: ${{ vars.TAURI_UPDATER_ENDPOINT }}
+      TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate tag and protected release inputs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || { echo 'Release builds require a v* tag.' >&2; exit 1; }
+          rules="$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '.protection_rules | length')"
+          [[ "$rules" =~ ^[1-9][0-9]*$ ]] || { echo 'The release environment has no configured protection rules.' >&2; exit 1; }
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: 20.19.0
           cache: npm
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable action revision
+        with:
+          toolchain: stable
 
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build and upload bundles
-        uses: tauri-apps/tauri-action@v0
+      - name: Prepare protected updater configuration
+        run: node .github/scripts/prepare_updater_release.mjs
+
+      - name: Build signed installer and updater archive
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]] || { echo 'release environment is missing TAURI_SIGNING_PRIVATE_KEY' >&2; exit 1; }
+          npm run tauri -- build --bundles ${{ matrix.bundles }} --config src-tauri/tauri.release.conf.json
+
+      - name: Collect platform assets
+        run: node .github/scripts/collect_updater_assets.mjs ${{ matrix.platform }}
+
+      - name: Verify updater 2.14.1 signed-version compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          case '${{ matrix.platform }}' in
+            macos) archive="$(find release-assets/macos -maxdepth 1 -name '*.app.tar.gz' -type f -print -quit)" ;;
+            windows) archive="$(find release-assets/windows -maxdepth 1 -name '*.nsis.zip' -type f -print -quit)" ;;
+          esac
+          [[ -n "$archive" && -s "$archive" && -s "$archive.sig" ]] || { echo 'updater archive or signature is missing' >&2; exit 1; }
+          cargo run --locked --manifest-path .github/scripts/updater-signed-version-check/Cargo.toml -- \
+            "$archive" "$archive.sig" "$TAURI_UPDATER_PUBLIC_KEY" "$version"
+
+      - name: Upload signed updater assets for release assembly
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          tagName: "v__VERSION__"
-          releaseName: "clicky v__VERSION__"
-          releaseBody: "Cross-platform desktop build artifacts for clicky."
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.tauri_args }}
+          name: updater-${{ matrix.platform }}
+          path: release-assets/${{ matrix.platform }}/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Validate signatures, draft, then publish stable
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    env:
+      TAURI_UPDATER_ENDPOINT: ${{ vars.TAURI_UPDATER_ENDPOINT }}
+      TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+    steps:
+      - name: Verify release environment protection
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rules="$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '.protection_rules | length')"
+          [[ "$rules" =~ ^[1-9][0-9]*$ ]] || { echo 'The release environment has no configured protection rules.' >&2; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20.19.0
+
+      - name: Download macOS and Windows assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: updater-*
+          path: release-assets
+          merge-multiple: false
+
+      - name: Rename downloaded platform directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv release-assets/updater-macos release-assets/macos
+          mv release-assets/updater-windows release-assets/windows
+
+      - name: Verify each updater archive signature and signed version
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$TAURI_UPDATER_PUBLIC_KEY" && -n "$TAURI_UPDATER_ENDPOINT" ]] || {
+            echo 'release environment is missing updater public key or endpoint' >&2; exit 1;
+          }
+          version="${GITHUB_REF_NAME#v}"
+          for platform in macos windows; do
+            if [[ "$platform" == macos ]]; then suffix='.app.tar.gz'; else suffix='.nsis.zip'; fi
+            archive="$(find "release-assets/$platform" -maxdepth 1 -type f -name "*$suffix" -print -quit)"
+            [[ -n "$archive" && -s "$archive" && -s "$archive.sig" ]] || {
+              echo "missing or empty $platform updater archive/signature" >&2; exit 1;
+            }
+            cargo run --locked --manifest-path .github/scripts/updater-signed-version-check/Cargo.toml -- \
+              "$archive" "$archive.sig" "$TAURI_UPDATER_PUBLIC_KEY" "$version"
+          done
+
+      - name: Build and validate complete update manifest
+        run: node .github/scripts/assemble_updater_manifest.mjs release-assets
+
+      - name: Create draft Release after validation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || { echo 'Release publishing requires a v* tag.' >&2; exit 1; }
+          gh release create "$tag" --draft --title "clicky $tag" \
+            --notes $'Signed macOS DMG and Windows NSIS update assets. In-app update scope: DMG-installed macOS and NSIS-installed Windows only. Homebrew and MSI are excluded.\n\n<!-- P31_HOMEBREW_EXCLUDED -->' \
+            release-assets/macos/* release-assets/windows/* release-assets/latest.json
+          [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]
+          while IFS= read -r asset; do
+            [[ -n "$asset" ]] || continue
+            gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx -- "$(basename "$asset")" >/dev/null
+          done < <(find release-assets/macos release-assets/windows -maxdepth 1 -type f -print; echo release-assets/latest.json)
+          mkdir -p release-assets/remote-check
+          gh release download "$tag" --dir release-assets/remote-check
+          while IFS= read -r asset; do
+            [[ -n "$asset" ]] || continue
+            remote="release-assets/remote-check/$(basename "$asset")"
+            [[ -f "$remote" ]] || { echo "missing remote release asset: $(basename "$asset")" >&2; exit 1; }
+            cmp "$asset" "$remote"
+          done < <(find release-assets/macos release-assets/windows -maxdepth 1 -type f -print; echo release-assets/latest.json)
+          for platform in macos windows; do
+            if [[ "$platform" == macos ]]; then suffix='.app.tar.gz'; else suffix='.nsis.zip'; fi
+            archive="$(find release-assets/remote-check -maxdepth 1 -type f -name "*$suffix" -print -quit)"
+            [[ -n "$archive" && -s "$archive" && -s "$archive.sig" ]] || {
+              echo "missing remote $platform updater archive/signature" >&2; exit 1;
+            }
+            cargo run --locked --manifest-path .github/scripts/updater-signed-version-check/Cargo.toml -- \
+              "$archive" "$archive.sig" "$TAURI_UPDATER_PUBLIC_KEY" "${tag#v}"
+          done
+
+      - name: Publish stable Release only after remote asset verification
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

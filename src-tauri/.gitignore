@@ -4,6 +4,7 @@
 # Tauri generated files
 /gen/
 /gen/schemas/
+/tauri.release.conf.json
 
 # OS/editor noise
 .DS_Store

@@ -165,6 +165,26 @@ pub fn current_recent_env(state: &AppRuntimeState) -> Option<EnvSelection> {
     state.recent_at(0)
 }
 
+#[tauri::command]
+fn updater_configured(app: tauri::AppHandle) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        app.config()
+            .plugins
+            .0
+            .get("updater")
+            .and_then(|config| {
+                serde_json::from_value::<tauri_plugin_updater::Config>(config.clone()).ok()
+            })
+            .is_some_and(|config| !config.pubkey.trim().is_empty() && !config.endpoints.is_empty())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+        false
+    }
+}
+
 /// Creates local storage on first launch and imports legacy YAML when available.
 fn init_storage() -> Result<(), String> {
     let path = storage_service::db_path()?;
@@ -210,11 +230,17 @@ pub fn run() {
         error!("storage initialization failed: {}", e);
     }
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(AppRuntimeState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let builder = builder
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build());
+
+    builder
         .setup(|app| {
             let state = app.state::<AppRuntimeState>();
             let _ = state.load_from_disk();
@@ -248,6 +274,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            updater_configured,
             controller::commands::list_groups,
             controller::commands::create_group,
             controller::commands::rename_group,

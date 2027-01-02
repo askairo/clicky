@@ -8,6 +8,7 @@ import EnvironmentPage from "./EnvironmentPage";
 import SitesPage from "./SitesPage";
 import Modal from "../components/Modal";
 import McpSettingsPanel from "./McpSettingsPanel";
+import UpdatePanel, { useUpdater } from "./UpdatePanel";
 
 function Feedback({ c, modal = false }: { c: ReturnType<typeof useClickyPageModel>; modal?: boolean }) {
   const { actionFeedback, trayFeedback } = c;
@@ -33,6 +34,8 @@ function Feedback({ c, modal = false }: { c: ReturnType<typeof useClickyPageMode
 function App() {
   const [sites, setSites] = useState(false);
   const [settings, setSettings] = useState(false);
+  const updater = useUpdater();
+  const updateAvailable = Boolean(updater.state.update);
   const c = useClickyPageModel(settings);
   const openSettings = () => {
     c.setRevealSensitive(false);
@@ -64,6 +67,9 @@ function App() {
           <button className="icon-button" aria-label="设置" title="设置" onClick={openSettings}>
             <Settings2 size={18} />
           </button>
+          {updateAvailable && <button className="update-entry" aria-label="有可用更新" title="有可用更新" onClick={openSettings}>
+            <span className="update-dot" />更新
+          </button>}
         </nav>
       </header>
 
@@ -74,16 +80,16 @@ function App() {
         <button onClick={openSettings}><Plug size={16} />MCP 设置</button>
       </footer>
 
-      {settings && (
-        <Modal title="设置" onClose={() => setSettings(false)}>
+      {settings && <Modal title="设置" onClose={() => setSettings(false)}>
           <header className="io-modal-header">
             <h2>设置</h2>
             <button className="icon-button" aria-label="关闭" onClick={() => setSettings(false)}><X size={17} /></button>
           </header>
-          <McpSettingsPanel />
+          <UpdatePanel updater={updater} hasUnsavedChanges={c.hasUnsavedChanges}
+            saving={c.saving} onSaveChanges={c.onSaveVars} />
+          {settings && <McpSettingsPanel />}
           <Feedback c={c} modal />
-        </Modal>
-      )}
+      </Modal>}
 
       {c.ioModalOpen && (
         <Modal title="导入 / 导出" onClose={() => c.setIoModalOpen(false)} wide>
